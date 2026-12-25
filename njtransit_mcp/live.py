@@ -17,6 +17,7 @@ What's peculiar to these APIs:
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -25,9 +26,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from transit_core import when
 from transit_core.cache import LiveDataError, SharedCache
@@ -39,7 +42,9 @@ CREDENTIALS = Path(os.environ.get("NJTRANSIT_CREDENTIALS") or Path.home() / ".co
 RAIL_URL = os.environ.get("NJTRANSIT_RAIL_API", "https://raildata.njtransit.com/api/TrainData")
 BUS_URL = os.environ.get("NJTRANSIT_BUS_API", "https://pcsdata.njtransit.com/api/BUSDV2")
 TIMEOUT = float(os.environ.get("NJTRANSIT_API_TIMEOUT", "12"))
-BOARD_TTL = 30  # seconds an answer is shared
+BOARD_TTL = 30  # seconds an answer is shared; up to 10 times that on a busy day (see QUOTA)
+OLDEST = 600  # if a new answer can't be had, one up to this old is better than none
+SAY_AGE = 60  # NJ Transit's terms: don't call anything older real time
 TOKEN_SECONDS = 23 * 3600
 MAX_LOGINS_PER_DAY = 6  # of the 10 allowed
 # Under NJ Transit's 100,000 and 40,000. The rest is for downloads and alerts, which aren't counted.
@@ -63,6 +68,27 @@ def credentials() -> tuple[str, str] | None:
         pass
     user, password = found.get("NJTRANSIT_USERNAME"), found.get("NJTRANSIT_PASSWORD")
     return (user, password) if user and password else None
+
+
+_used: ContextVar[list[datetime] | None] = ContextVar("used", default=None)
+
+
+def tells_age(tool):
+    """For a tool that uses live data: its result says how old the oldest of it is, if over a minute."""
+    @functools.wraps(tool)
+    def run(*args, **kwargs) -> dict:
+        used: list[datetime] = []
+        reset = _used.set(used)
+        try:
+            out = tool(*args, **kwargs)
+        finally:
+            _used.reset(reset)
+        if used and (age := (when.now() - min(used)).total_seconds()) > SAY_AGE:
+            minutes = round(age / 60)
+            out["live_data_age"] = (f"Some live data here is from {when.fmt_time(min(used))}, {minutes} minute{'s' * (minutes > 1)} ago, "
+                                    "to stay within NJ Transit's limits or because newer data couldn't be had. Tell the rider.")
+        return out
+    return run
 
 
 class Api:
@@ -130,6 +156,10 @@ class Api:
         tmp.replace(self.token_file)
 
     def call(self, method: str, **params: str):
+        return self.call_at(method, **params)[0]
+
+    def call_at(self, method: str, **params: str) -> tuple[Any, datetime]:
+        """(NJ Transit's answer, when it was given, which can be minutes ago)"""
         def fetch():
             token = self._token()
             r = self._post(method, {"token": token, **params})
@@ -139,9 +169,13 @@ class Api:
                 error = r.get("errorMessage") if isinstance(r, dict) else None
             if error:
                 raise LiveDataError(f"NJ Transit's {self.name} data isn't available: {error}")
-            return r
+            return r, when.now()
 
-        return self.cache.get(json.dumps([method, params]), fetch, BOARD_TTL, stale=60)
+        ttl = BOARD_TTL * QUOTA.stretch(self.name)
+        r, at = self.cache.get(json.dumps([method, params]), fetch, ttl, stale=OLDEST - ttl)
+        if (used := _used.get()) is not None:
+            used.append(at)
+        return r, at
 
 
 rail = Api("train", RAIL_URL, "getToken")
@@ -251,11 +285,18 @@ def _seconds_late(s) -> int | None:
         return None
 
 
+def _status(s: str | None, at: datetime) -> str:
+    """What a board says of a train. "in 8 Min" and "BOARDING" aren't kept once they're old."""
+    s = (s or "").strip()
+    old = (when.now() - at).total_seconds() > SAY_AGE
+    return "" if old and re.search(r"\bmin|board|all aboard|stand ?by", s, re.I) else s
+
+
 def board(name: str) -> tuple[list[LiveTrain], list[str]]:
     """(the next trains on a station's live board with their stops, its messages)."""
     trains, messages = {}, []
     for code in station_codes(name):
-        r = rail.call("getTrainSchedule", station=code)
+        r, at = rail.call_at("getTrainSchedule", station=code)
         if not isinstance(r, dict):
             raise LiveDataError("NJ Transit's train data couldn't be read.")
         for m in r.get("STATIONMSGS") or []:
@@ -270,7 +311,7 @@ def board(name: str) -> tuple[list[LiveTrain], list[str]]:
             trains[number] = LiveTrain(
                 number, re.sub(r"\s*(?:&#9992|✈|-SEC\b|&nbsp;?).*", "", (i.get("DESTINATION") or "")).strip(),
                 (i.get("LINE") or "").strip(), parse_time(i.get("SCHED_DEP_DATE")), _seconds_late(i.get("SEC_LATE")),
-                (i.get("STATUS") or "").strip(), _TRACKS.get((code, track), track), (i.get("INLINEMSG") or "").strip(),
+                _status(i.get("STATUS"), at), _TRACKS.get((code, track), track), (i.get("INLINEMSG") or "").strip(),
                 _stops(i.get("STOPS")))
     return sorted(trains.values(), key=lambda t: t.scheduled or datetime.max.replace(tzinfo=when.TZ)), messages
 
@@ -318,18 +359,17 @@ CROWDING = {"EMPTY": "many seats", "LIGHT": "many seats", "MEDIUM": "some seats"
 
 def bus_board(stop_id: str) -> tuple[list[LiveBus], str | None]:
     """(buses due at a stop in the next hour, NJ Transit's message there if any)."""
-    r = bus.call("getBusDV", stop=stop_id, direction="", route="", IP="")
+    r, at = bus.call_at("getBusDV", stop=stop_id, direction="", route="", IP="")
     if not isinstance(r, dict):
         raise LiveDataError("NJ Transit's bus data couldn't be read.")
-    now = when.now()
     out = []
     for t in r.get("DVTrip") or []:
         text = (t.get("departuretime") or "").strip()
         expected = None
         if m := re.search(r"in (\d+) min", text, re.I):
-            expected = now + timedelta(minutes=int(m.group(1)))
+            expected = at + timedelta(minutes=int(m.group(1)))
         elif re.search(r"approach|arriv|now|due|board", text, re.I):
-            expected = now
+            expected = at
         load = (t.get("passload") or "").strip().upper()
         out.append(LiveBus((t.get("public_route") or "").strip(), (t.get("header") or "").strip(),
                            (t.get("lanegate") or "").strip(), expected, parse_time(t.get("sched_dep_time")),

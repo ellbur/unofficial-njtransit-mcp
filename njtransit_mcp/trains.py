@@ -479,6 +479,7 @@ def _nothing(feed, origin, dest, ws, we, day, limit) -> dict:
     return out
 
 
+@live.tells_age
 def next_trains(from_station, to_station, count) -> dict:
     try:
         feed = FEEDS.get("rail")
@@ -556,6 +557,7 @@ def _extra_trains(feed, over: Overlay, origin, dest, now, listed: list[dict]) ->
     return out
 
 
+@live.tells_age
 def departures(station, count, line, toward) -> dict:
     try:
         feed = FEEDS.get("rail")
@@ -620,6 +622,7 @@ def departures(station, count, line, toward) -> dict:
     return result | over.result()
 
 
+@live.tells_age
 def train_status(number: str) -> dict:
     n = re.sub(r"\D", "", number).lstrip("0")
     if not n:

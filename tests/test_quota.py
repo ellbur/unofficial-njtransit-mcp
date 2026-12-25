@@ -46,3 +46,19 @@ def test_nothing_is_sent_uncounted(tmp_path):
     (tmp_path / "q.sqlite").write_text("not a database" * 100)
     with pytest.raises(LiveDataError, match="couldn't count"):
         DailyQuota(tmp_path / "q.sqlite", 2).take("bus")
+
+
+def test_answers_are_shared_for_longer_as_it_fills(tmp_path, monkeypatch):
+    q, now = DailyQuota(tmp_path / "q.sqlite", 1000, {"train": 100}), time.time()
+    seen = []
+    for _ in range(100):
+        seen.append(q.stretch("train"))
+        q.take("train")
+    assert seen[50] == 1 and seen == sorted(seen) and 2 < seen[70] < 4 and seen[90] == 10
+    assert q.stretch("bus") == 1
+    # The next day is likely to be as busy. It wears off over a week.
+    days = []
+    for d in range(1, 9):
+        monkeypatch.setattr(time, "time", lambda: now + d * 86400 + 7200)
+        days.append(DailyQuota(q.path, 1000, {"train": 100}).stretch("train"))
+    assert days == sorted(days, reverse=True) and days[0] > 6 and 1 < days[4] < 3 and days[-1] == 1

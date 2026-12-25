@@ -385,6 +385,7 @@ def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.L
     return matched, extra, None, messages
 
 
+@live.tells_age
 def departures(stop, route, count) -> dict:
     try:
         feed = FEEDS.get("bus")
@@ -457,6 +458,7 @@ def departures(stop, route, count) -> dict:
     return result | route_alerts(routes, now.date())
 
 
+@live.tells_age
 def vehicles(route) -> dict:
     try:
         feed = FEEDS.get("bus")

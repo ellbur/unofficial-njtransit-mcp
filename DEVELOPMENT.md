@@ -53,7 +53,9 @@ stand-in (`tests/conftest.py`). With a login, check first:
 **Limits.** 10 rail logins a day (a token lasts 24 hours, and is kept in the data directory), 40,000
 rail requests a day, 100,000 in all (more needs NJ Transit's written consent). `transit_core/quota.py` counts every
 request to the two APIs, logins and retries too, and stops at 36,000 and 90,000 in any 24 hours; tools then give
-timetables. The count is in the data directory, so it survives restarts and covers every server using that
+timetables. Before that, as either fills from half to 90%, answers are shared for longer, from 30 seconds up to 5
+minutes, and it takes a week to go back down after the traffic does. If a new answer can't be had at all, one up to
+10 minutes old is used. Whenever live data is over a minute old, `live_data_age` in the result says so. The count is in the data directory, so it survives restarts and covers every server using that
 directory, but not one on another machine: two of those with the same login could go over together.
 
 **Terms.** Serve riders from this server and not NJ Transit's; don't imply that NJ Transit runs or

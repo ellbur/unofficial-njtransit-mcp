@@ -1,5 +1,6 @@
 """Live data and alerts laid over the timetable, against a stand-in for NJ Transit's APIs."""
 
+import time
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -121,6 +122,27 @@ def test_daily_limit(njt, monkeypatch):
     with pytest.raises(LiveDataError, match="daily limit"):
         live.bus.call("getVehicleLocations")
     assert len(njt.calls) == 5
+
+
+def test_old_data_is_better_than_none_and_says_its_age(njt, monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(time, "monotonic", lambda: 1e6 + clock[0])
+    monkeypatch.setattr(when, "now", lambda: NOW + timedelta(seconds=clock[0]))
+    njt.boards["NY"] = [board_item("3833", "8:10", late=12, status="in 22 Min"), board_item("3835", "8:40")]
+    njt.bus_boards["26229"] = [bus_entry("161", "PATERSON", "in 14 mins", "8:10")]
+    r = trains.next_trains("NYP", "Trenton", 2)
+    assert "live_data_age" not in r and "in 22 Min" in str(r)
+    buses.departures("PABT", None, 10)
+    monkeypatch.setattr(live.QUOTA, "total", 1)  # used up
+    clock[0] = 300
+    r = trains.next_trains("NYP", "Trenton", 2)
+    assert "from 8:00 AM, 5 minutes ago" in r["live_data_age"] and "live_note" not in r
+    assert "12 min late" in str(r) and "in 22 Min" not in str(r)
+    r = buses.departures("PABT", None, 10)
+    assert next(d for d in r["departures"] if d["route"] == "161")["expected"] == "8:14 AM" and "live_data_age" in r
+    clock[0] = 700
+    r = trains.next_trains("NYP", "Trenton", 2)
+    assert "daily limit" in r["live_note"] and "live_data_age" not in r
 
 
 def bus_entry(route, header, text, sched, **k):

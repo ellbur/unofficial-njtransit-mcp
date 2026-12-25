@@ -48,7 +48,8 @@ Orange counties.
 - Read status and cancelled on each trip. A cancelled train is listed so the rider knows
   about it; don't recommend it. Without live data (live_note says so), results are the
   timetable plus NJ Transit's alerts: say times are scheduled, not live, and never say that
-  a train is on time.
+  a train is on time. live_data_age means the live data is some minutes old: tell the rider, and
+  that tracks, delays and gates may have changed since.
 - Trains marked on_live_board: false haven't left yet, though the station's board has dropped
   them. A train with likely_departed has probably gone.
 - service_alerts in results are headlines for the lines and stations used, with the date they
