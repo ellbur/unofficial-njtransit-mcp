@@ -2,9 +2,11 @@
 
 from datetime import date, datetime, timedelta
 
+import pytest
 from conftest import BUS, NOW, board_item, clock, stop_row
 from njtransit_mcp import alerts, buses, holidays, live, server, trains
 from transit_core import when
+from transit_core.cache import LiveDataError
 
 CANCELLED = ("NEC train #3833, the 8:10 AM departure from PSNY, scheduled to arrive into Trenton at 9:28 AM is cancelled "
              "due to engineer availability.")
@@ -104,6 +106,21 @@ def test_refused_login_stops_before_the_daily_limit(njt):
         r = trains.next_trains("NYP", "Trenton", 1)
         assert "refus" in r["live_note"] and "secret" not in str(r) and "someone" not in str(r)
     assert njt.count("getToken") == live.MAX_LOGINS_PER_DAY
+
+
+def test_daily_limit(njt, monkeypatch):
+    monkeypatch.setattr(live.QUOTA, "each", {"train": 3})
+    for _ in range(3):
+        live.rail.cache.clear()
+        r = trains.next_trains("NYP", "Trenton", 1)
+    assert len(njt.calls) == 3 and live.QUOTA.used() == {"train": 3}  # the login counts
+    assert "daily limit" in r["live_note"] and r["trips"]  # still has the timetable
+    live.bus.call("getVehicleLocations")  # buses have what's left of the total
+    monkeypatch.setattr(live.QUOTA, "total", 5)
+    live.bus.cache.clear()
+    with pytest.raises(LiveDataError, match="daily limit"):
+        live.bus.call("getVehicleLocations")
+    assert len(njt.calls) == 5
 
 
 def bus_entry(route, header, text, sched, **k):

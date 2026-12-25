@@ -9,7 +9,8 @@
 | `gtfs.py` | Timetables of trains, held in memory, and trips on them with changes |
 | `bus.py` | Bus timetables, converted once per download into a compact form; stops grouped into corners and terminals |
 | `feeds.py` | Downloads timetables, keeps them on disk, notices new ones |
-| `cache.py` | Shares live answers between callers and limits requests |
+| `cache.py` | Shares live answers between callers and limits requests per minute |
+| `quota.py` | Keeps an agency's daily limit on requests |
 | `places.py`, `geocode.py` | Stops near a point, on a street or in an area; OpenStreetMap lookups |
 | `when.py`, `names.py` | Dates, times and names as riders write them |
 
@@ -50,7 +51,10 @@ stand-in (`tests/conftest.py`). With a login, check first:
 - Whether a stop number works for Port Authority, or it needs `PABT`.
 
 **Limits.** 10 rail logins a day (a token lasts 24 hours, and is kept in the data directory), 40,000
-rail requests a day, 100,000 in all. Run one instance, so the cache and limits are shared.
+rail requests a day, 100,000 in all (more needs NJ Transit's written consent). `transit_core/quota.py` counts every
+request to the two APIs, logins and retries too, and stops at 36,000 and 90,000 in any 24 hours; tools then give
+timetables. The count is in the data directory, so it survives restarts and covers every server using that
+directory, but not one on another machine: two of those with the same login could go over together.
 
 **Terms.** Serve riders from this server and not NJ Transit's; don't imply that NJ Transit runs or
 endorses this; say that data may not be real time.
@@ -117,7 +121,7 @@ Transportation Center and others are grouped (`BusFeed.HUBS`).
 |---|---|---|
 | `NJTRANSIT_USERNAME`, `NJTRANSIT_PASSWORD` | | developer login |
 | `NJTRANSIT_CREDENTIALS` | `~/.config/njtransit-mcp/credentials.env` | a file with those two |
-| `NJTRANSIT_DATA_DIR` | `~/.cache/njtransit-mcp` | timetables and tokens |
+| `NJTRANSIT_DATA_DIR` | `~/.cache/njtransit-mcp` | timetables, tokens and the count of requests |
 | `NJTRANSIT_GTFS_MAX_AGE_HOURS` | 24 | how often to look for new timetables |
 | `NJTRANSIT_GEOCODER_URL` | OpenStreetMap's Nominatim | another Nominatim server |
 | `MCP_TRANSPORT`, `HOST`, `PORT` | `stdio`, `0.0.0.0`, 8000 | |

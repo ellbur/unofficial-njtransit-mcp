@@ -12,7 +12,7 @@ What's peculiar to these APIs:
 - Errors come as {"errorMessage": ...}, sometimes with HTTP 500, sometimes with 200.
 - Times are New York time as text, in a different format in each API.
 - NJ Transit's terms: serve riders from our own server, not theirs; at most 100,000 requests a
-  day; don't say the data is real time when it's over a minute old.
+  day, of which 40,000 for trains (QUOTA counts them); don't say the data is real time when it's over a minute old.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from pathlib import Path
 
 from transit_core import when
 from transit_core.cache import LiveDataError, SharedCache
+from transit_core.quota import DailyQuota
 
 from .feeds import DATA_DIR, USER_AGENT
 
@@ -41,6 +42,8 @@ TIMEOUT = float(os.environ.get("NJTRANSIT_API_TIMEOUT", "12"))
 BOARD_TTL = 30  # seconds an answer is shared
 TOKEN_SECONDS = 23 * 3600
 MAX_LOGINS_PER_DAY = 6  # of the 10 allowed
+# Under NJ Transit's 100,000 and 40,000. The rest is for downloads and alerts, which aren't counted.
+QUOTA = DailyQuota(DATA_DIR / "requests.sqlite", 90_000, {"train": 36_000})
 
 
 class NoLogin(LiveDataError):
@@ -70,6 +73,7 @@ class Api:
         self._lock = threading.Lock()
 
     def _post(self, method: str, fields: dict[str, str]):
+        QUOTA.take(self.name)
         boundary = secrets.token_hex(16)
         body = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
                        for k, v in fields.items()) + f"--{boundary}--\r\n"
@@ -106,6 +110,7 @@ class Api:
             logins = [t for t in saved.get("logins", []) if now - t < 24 * 3600] if saved.get("user") == login[0] else []
             if len(logins) >= MAX_LOGINS_PER_DAY:
                 raise LiveDataError(f"NJ Transit's {self.name} data is paused: it keeps refusing this server's login.")
+            QUOTA.check(self.name)  # an attempt that can't be sent shouldn't count as a login
             saved = {"user": login[0], "logins": logins + [now]}
             self._save(saved)  # first, so that an attempt that fails is counted
             r = self._post(self.login_method, {"username": login[0], "password": login[1]})
