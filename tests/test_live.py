@@ -181,8 +181,10 @@ def test_holiday_known_only_from_an_alert(advisories):
     advisories("all", [("NJ TRANSIT Holiday Service - Tuesday, December 29, 2026, to Friday, January 1, 2027", "Dec 15, 2026 01:00:00 PM", "x")])
     advisories.pages["/node/100"] = NOTICE.encode()
     r = buses.schedule("PABT", "stop 27328", "2026-12-30", None, None, None, 5)
-    assert "ordinary Wednesday" in r["warning"] and "Sunday schedule" in r["warning"]
-    assert "warning" not in buses.schedule("PABT", "stop 27328", "2026-12-29", None, None, None, 5)  # it says nothing of the 29th
+    assert r["trips"] == [] and "Sunday schedule" in r["times_not_known"][0]["why"] and "times_not_known" in r["note"]
+    r = buses.schedule("PABT", None, "2026-12-30", None, None, None, 5)
+    assert r["departures"] == [] and "later_service" not in r and "No " not in r["note"]
+    assert "times_not_known" not in buses.schedule("PABT", "stop 27328", "2026-12-29", None, None, None, 5)  # it says nothing of the 29th
     r = trains.schedule("NYP", "Trenton", "2026-12-31", None, None, None, 1)
     assert "Early trains. After 6:30 PM, extra trains." in r["special_service"] and "Sunday" not in r["special_service"]
 
@@ -198,17 +200,16 @@ def guide(advisories, eve, after="<h1>Day After 12/30/26</h1>All other NJT lines
 
 
 def test_holiday_guide_changes_each_route(advisories):
-    guide(advisories, ROW.format("161", "No Service", "") + ROW.format("165", "Web Special", '<a href="https://content.njtransit.com/NYE165.pdf">x</a>'))
+    special_row = ROW.format("165", "Web Special", '<a href="https://content.njtransit.com/NYE165.pdf">x</a>')
+    guide(advisories, ROW.format("161", "No Service", "") + special_row)  # not one ordinary schedule: not believed
     r = buses.schedule("PABT", None, "2026-12-31", None, None, None, 9)
-    assert "161" not in str(r.get("holiday_service")) and "warning" not in r  # not one ordinary schedule: not believed
+    assert r["departures"] == [] and r["times_not_known"][0]["routes"] == "161, 165"
     alerts.cache.clear()
-    BUS._like.clear()
-    guide(advisories, ROW.format("161", "No Service", "") + ROW.format("165", "Web Special", '<a href="https://content.njtransit.com/NYE165.pdf">x</a>')
-          + ROW.format("999", "Weekday", ""))
+    BUS._service.clear()
+    guide(advisories, ROW.format("161", "Weekday", "") + special_row)  # and the PDF can't be had
     r = buses.schedule("PABT", None, "2026-12-31", None, None, None, 9)
-    assert [d["route"] for d in r["departures"]] == ["165"]
-    assert "no service on 161" in r["holiday_service"]
-    assert r["special_timetables"] == {"165": "https://content.njtransit.com/NYE165.pdf"} and "special timetable" in r["warning"]
+    assert {d["route"] for d in r["departures"]} == {"161", "161P"} and "weekday schedule on 161" in r["holiday_service"]
+    assert [(x["routes"], x["see"]) for x in r["times_not_known"]] == [("165", "https://content.njtransit.com/NYE165.pdf")]
 
 
 def test_holiday_with_another_days_schedule(advisories):

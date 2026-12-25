@@ -58,7 +58,9 @@ Orange counties.
   number on the stop's sign. The same corner exists in many towns, so include the town.
   A to_stop can be a whole town. On holidays, holiday_service in bus results says which
   kind of schedule the times follow: mention it. Times marked estimated are between a special
-  timetable's main stops: say they're approximate. Pass on a warning. routes_stopping_nearby has buses that
+  timetable's main stops: say they're approximate. Pass on a warning. Routes in
+  times_not_known are left out because their times that day aren't known: say so, give the link,
+  and never fill in with an ordinary day's times. routes_stopping_nearby has buses that
   stop a short walk from where the rider asked.
   board_stop_id is the number on the sign of the stop the bus leaves from; board_stop_where is
   the side of the street, worked out from how the buses run. If it's missing, you can't tell.

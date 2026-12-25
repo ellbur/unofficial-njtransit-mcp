@@ -5,12 +5,13 @@ the ordinary bus most like it: on the same route, calling at the same main stops
 long, at about that time of day. The new bus gets that one's stops, with the PDF's times at the
 main stops and estimates between them. Most are ordinary buses with nothing changed.
 
-The PDFs and what was read from them are kept in the data directory. They're made for one date
-and taken to be right for KEEP_DAYS.
+The PDFs and what was read from them are kept in the data directory, and checked for changes more
+often as the day gets close (keep_seconds).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import multiprocessing
@@ -24,6 +25,7 @@ from datetime import date
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from transit_core import when
 from transit_core.bus import street_parts
 from transit_core.cache import LiveDataError
 from transit_core.names import normalize
@@ -31,10 +33,8 @@ from transit_core.names import normalize
 from . import alerts, feeds, pdf_tables
 
 log = logging.getLogger(__name__)
-KEEP_DAYS = 60
 WAIT_SECONDS = 20  # how long the first question about such a day waits for its timetables
-RETRY_SECONDS = 6 * 3600  # for PDFs that couldn't be had or read
-MAX_UNMATCHED = 0.1  # of a route's buses; with more, the PDF is only linked
+CHECK_SECONDS = 6 * 3600  # how often a running server looks for PDFs that are due a check, or failed
 _lock = threading.Lock()
 _jobs: dict[tuple, threading.Thread] = {}
 _tried: dict[tuple, float] = {}
@@ -49,24 +49,33 @@ def _folder(day: date) -> Path:
     return feeds.DATA_DIR / "special-timetables" / day.isoformat()
 
 
+def keep_seconds(day: date) -> float:
+    """How long a day's PDFs go before they're checked for changes: up to 60 days while it's far
+    off, then a quarter of the time left, and 6 hours from the day before."""
+    left = (day - when.now().date()).days
+    return min(60, max(0.25, left / 4)) * 86400
+
+
 def _parse(path: str, day: date, name: str) -> list[dict]:
     """In a process of its own: it takes a second or two of work for each PDF."""
     return [asdict(t) for t in pdf_tables.read(Path(path).read_bytes(), day, name)]
 
 
-def tables(day: date, name: str, urls: set[str]) -> dict[str, list[pdf_tables.Table]]:
-    """{PDF's address: its tables}, from disk or NJ Transit. One that can't be had or read is left out."""
+def tables(day: date, name: str, urls: set[str]) -> dict[str, tuple[str, list[pdf_tables.Table]]]:
+    """{PDF's address: (its hash, its tables)}, from disk or NJ Transit. One that can't be had or
+    read is left out. If NJ Transit can't be reached, a saved one is still used."""
     folder = _folder(day)
     folder.mkdir(parents=True, exist_ok=True)
-    out, todo = {}, []
+    out, todo, saved_hash = {}, [], {}
     for url in sorted(urls):
         stem = re.sub(r"[^\w-]", "_", url.rsplit("/", 1)[-1].removesuffix(".pdf"))
         saved = folder / f"{stem}.json"
         try:
             data = json.loads(saved.read_text())
-            if data["url"] == url and time.time() - saved.stat().st_mtime < KEEP_DAYS * 86400:
-                out[url] = _tables(data["tables"])
-                continue
+            if data["url"] == url:
+                out[url], saved_hash[url] = (data["sha256"], _tables(data["tables"])), data["sha256"]
+                if time.time() - saved.stat().st_mtime < keep_seconds(day):
+                    continue
         except (OSError, ValueError, KeyError, TypeError):
             pass
         todo.append((url, folder / f"{stem}.pdf", saved))
@@ -74,25 +83,34 @@ def tables(day: date, name: str, urls: set[str]) -> dict[str, list[pdf_tables.Ta
         return out
 
     def download(job):
-        url, pdf, _ = job
+        url, pdf, saved = job
         try:
-            pdf.write_bytes(alerts._get(url))
-            return job
+            blob = alerts._get(url)
+            sha = hashlib.sha256(blob).hexdigest()
+            if sha == saved_hash.get(url):
+                saved.touch()  # no change
+                return None
+            pdf.write_bytes(blob)
+            return *job, sha
         except (LiveDataError, OSError) as e:
             log.warning("%s couldn't be downloaded: %s", url, e)
 
     with ThreadPoolExecutor(4) as pool:
         got = [job for job in pool.map(download, todo) if job]
+    if not got:
+        return out
     with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
-        jobs = [(url, saved, pool.submit(_parse, str(pdf), day, name)) for url, pdf, saved in got]
-        for url, saved, job in jobs:
+        jobs = [(url, saved, sha, pool.submit(_parse, str(pdf), day, name)) for url, pdf, saved, sha in got]
+        for url, saved, sha, job in jobs:
             try:
                 found = job.result(timeout=120)
-            except Exception as e:  # whatever a strange PDF brings: its route keeps the link to it
+            except Exception as e:  # whatever a strange PDF brings: its route keeps only the link to it
                 log.warning("%s couldn't be read: %s", url, e)
+                out.pop(url, None)  # what was saved is of an older PDF
+                saved.unlink(missing_ok=True)
                 continue
-            saved.write_text(json.dumps({"url": url, "tables": found}))
-            out[url] = _tables(found)
+            saved.write_text(json.dumps({"url": url, "sha256": sha, "tables": found}))
+            out[url] = sha, _tables(found)
     return out
 
 
@@ -239,40 +257,43 @@ def _times(feed, trip: int, pairs: list[tuple[int, int]]) -> tuple[list[int], li
 
 
 def _load(feed, h) -> None:
-    done = dict(feed.special.get(h.day, {}))
+    had, done = feed.special.get(h.day, {}), {}
     try:
-        found = tables(h.day, h.name, {u for r, u in h.timetables.items() if r not in done})
+        found = tables(h.day, h.name, set(h.timetables.values()))
         names = _Names(feed)
         for route, url in h.timetables.items():
-            if route in done or route not in feed.routes or url not in found:
+            if route not in feed.routes or url not in found:
                 continue
-            buses, unmatched = match(feed, route, found[url], names)
-            if not buses or unmatched > MAX_UNMATCHED * (len(buses) + unmatched):
-                log.warning("Route %s's timetable for %s doesn't fit its stops: %d of %d buses matched", route, h.day,
-                            len(buses), len(buses) + unmatched)
-                continue
-            service = f"special {h.day} {route}"
-            feed.add_trips(service, buses)
+            sha, tabs = found[url]
+            service = f"special {h.day} {route} {sha[:12]}"
+            if had.get(route) != service:
+                buses, unmatched = match(feed, route, tabs, names)
+                if unmatched or not buses:
+                    log.warning("Route %s's timetable for %s doesn't fit its stops: %d of %d buses matched", route, h.day,
+                                len(buses), len(buses) + unmatched)
+                    continue
+                feed.add_trips(service, buses)
             done[route] = service
     except Exception:
         log.exception("The special timetables for %s couldn't all be loaded", h.day)
+        done = {**had, **done}
     feed.special[h.day] = done
     _tried[id(feed), h.day] = time.monotonic()
 
 
 def services(feed, h, wait: float = WAIT_SECONDS) -> dict[str, str] | None:
     """{route: its service for the day}, for the routes whose special timetable could be read;
-    None while they're being read, which takes half a minute or so the first time."""
+    None while they're being read, which takes half a minute or so the first time. Later checks
+    for changes go on behind the answers."""
     if not h.timetables:
         return {}
     key = (id(feed), h.day)
     with _lock:
         job, done = _jobs.get(key), feed.special.get(h.day)
-        missing = done is None or (set(h.timetables) & set(feed.routes) - set(done)
-                                   and time.monotonic() - _tried.get(key, 0) > RETRY_SECONDS)
-        if missing and not (job and job.is_alive()):
-            job = _jobs[key] = threading.Thread(target=_load, args=(feed, h), daemon=True)
-            job.start()
+        if done is None or time.monotonic() - _tried.get(key, 0) > min(CHECK_SECONDS, keep_seconds(h.day)):
+            if not (job and job.is_alive()):
+                job = _jobs[key] = threading.Thread(target=_load, args=(feed, h), daemon=True)
+                job.start()
     if done is None:
         job.join(wait)
     return feed.special.get(h.day)

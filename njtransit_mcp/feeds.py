@@ -382,17 +382,21 @@ class BusFeed(bus.BusFeed):
 
     def __init__(self, *args):
         super().__init__(*args)
-        self._like: dict[date, tuple[float, dict]] = {}
+        self._service: dict[date, tuple[float, object]] = {}
         self.special: dict[date, dict[str, str]] = {}  # see special.py
 
-    def runs_like(self, day):
+    def service(self, day):
+        """How day's buses differ from the data: a holidays.Service."""
         from . import holidays  # which reads pages the way alerts.py does, and that needs this module
 
-        hit = self._like.get(day)
+        hit = self._service.get(day)
         if hit is None or hit[0] < time.monotonic():
-            like, final = holidays.runs_like(self, day)
-            hit = self._like[day] = (time.monotonic() + (300 if final else 5), like)
+            found = holidays.service(self, day)
+            hit = self._service[day] = (time.monotonic() + (300 if found.final else 5), found)
         return hit[1]
+
+    def runs_like(self, day):
+        return self.service(day).like
 
     def hub_of(self, stop):
         return next((name for name, lat, lon, m, pattern in self.HUBS

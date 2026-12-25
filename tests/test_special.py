@@ -96,4 +96,40 @@ def test_special_times_are_used_and_kept(monkeypatch, tmp_path):
     assert len(between) == 1 and 690 * 60 < feed.st_time[between[0]] < 740 * 60
     assert [d["route"] for d in buses.schedule("PABT", None, "2026-12-31", "6am", None, "165", 9)["departures"]] == ["165"]
     # Kept on disk: another start doesn't download it again.
-    assert special.tables(EVE, "New Year's Eve", {url})[url][0].stops == [NY, PATERSON] and asked.count(url) == 1
+    assert special.tables(EVE, "New Year's Eve", {url})[url][1][0].stops == [NY, PATERSON] and asked.count(url) == 1
+
+    def trips():
+        monkeypatch.setattr(special, "CHECK_SECONDS", 0)
+        monkeypatch.setattr(special, "keep_seconds", lambda day: 0)
+        holiday = holidays.on(EVE)
+        special.services(feed, holiday)
+        special._jobs[id(feed), EVE].join()
+        feed._service.clear()
+        monkeypatch.undo_checks()
+        return buses.schedule("PABT", "Main St at Broadway, Paterson", "2026-12-31", "6am", None, "161", 9)
+
+    # NJ Transit changes the PDF: the new times replace the old. Then it can't be read: no times.
+    monkeypatch.undo_checks = lambda: monkeypatch.setattr(special, "CHECK_SECONDS", 9e9) or monkeypatch.setattr(
+        special, "keep_seconds", lambda day: 9e9)
+    pdfs = {"now": make_pdf(table([("161", "915", "1000")], [NY, PATERSON]))}
+    monkeypatch.setattr(alerts, "_get", lambda u: b"<rss/>" if "rss" in u else pdfs["now"] if u == url else get(u))
+    assert [t["depart"] for t in trips()["trips"]] == ["9:15 AM"]
+    pdfs["now"] = b"%PDF-1.4 nonsense"
+    r = trips()
+    assert r["trips"] == [] and r["times_not_known"][0]["see"] == url and "couldn't read" in r["times_not_known"][0]["why"]
+    assert "times_not_known" in r["note"]
+
+
+def test_checks_more_often_as_the_day_gets_close():
+    def days(d):
+        return special.keep_seconds(d) / 86400
+
+    assert days(date(2027, 12, 31)) == 60  # it's December 28, 2026 here
+    assert days(date(2027, 1, 17)) == 5 and days(date(2027, 1, 1)) == 1 and days(date(2026, 12, 28)) == 0.25
+
+
+def test_observed_holidays():
+    for d, name in [((2027, 1, 18), "Martin"), ((2027, 2, 15), "Pres"), ((2027, 3, 26), "Good"), ((2027, 5, 31), "Mem"), ((2027, 7, 5), "Ind"),
+                    ((2026, 9, 7), "Labor"), ((2026, 11, 26), "Thanks"), ((2027, 12, 24), "Christmas"), ((2027, 12, 31), "New")]:
+        assert holidays.observed(date(*d)).startswith(name)
+    assert holidays.observed(date(2027, 1, 4)) is None and holidays.observed(date(2027, 7, 4)) is None

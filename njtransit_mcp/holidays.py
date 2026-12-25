@@ -140,22 +140,99 @@ def _like(feed, day: date, kind: str) -> date | None:
     return next((d for d in near if kind_of(d) == kind and d not in known and feed.covers(d)), None)
 
 
-def runs_like(feed, day: date) -> tuple[dict[str, date | str | None], bool]:
-    """({route: the day whose timetable it runs on this one, or the service made for it from its
-    PDF, or None for no service}, whether that's final), for the routes that don't run day's own."""
+def _easter(year: int) -> date:
+    a, b, c = year % 19, year // 100, year % 100
+    d = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    e = (32 + 2 * (b % 4) + 2 * (c // 4) - d - c % 4) % 7
+    f = d + e - 7 * ((a + 11 * d + 22 * e) // 451) + 114
+    return date(year, f // 31, f % 31 + 1)
+
+
+def observed(day: date) -> str | None:
+    """The holiday NJ Transit observes on day (njtransit.com/observed-holidays): one on a Saturday
+    is kept on the Friday before, and one on a Sunday on the Monday after."""
+    def nth(month, weekday, n):
+        first = date(day.year, month, 1)
+        return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+
+    def kept(d):
+        return d + timedelta(days={5: -1, 6: 1}.get(d.weekday(), 0))
+
+    may31 = date(day.year, 5, 31)
+    thanksgiving = nth(11, 3, 4)
+    return {
+        nth(1, 0, 3): "Martin Luther King, Jr. Day", nth(2, 0, 3): "Presidents' Day",
+        _easter(day.year) - timedelta(days=2): "Good Friday", may31 - timedelta(days=may31.weekday()): "Memorial Day",
+        kept(date(day.year, 7, 4)): "Independence Day", nth(9, 0, 1): "Labor Day", nth(10, 0, 2): "Columbus Day",
+        kept(date(day.year, 11, 11)): "Veterans' Day", thanksgiving: "Thanksgiving Day",
+        thanksgiving + timedelta(days=1): "the day after Thanksgiving", kept(date(day.year, 12, 25)): "Christmas Day",
+        kept(date(day.year, 1, 1)): "New Year's Day", kept(date(day.year + 1, 1, 1)): "New Year's Day",
+    }.get(day)
+
+
+def kinds_in(said: str) -> list[str]:
+    """The kinds of schedule a notice mentions: "Most bus routes will operate on a Sunday schedule"."""
+    return [k for k in KINDS if re.search(rf"\b{k}\b[^.,]*\bschedule", said, re.I)]
+
+
+@dataclass
+class Service:
+    """How a day's buses differ from the timetable data."""
+
+    like: dict[str, date | str | None] = field(default_factory=dict)  # see BusFeed.runs_like
+    unknown: dict[str, tuple[str, str]] = field(default_factory=dict)  # route -> (why, a page or PDF to see)
+    final: bool = True  # False while PDFs are being read
+
+
+def service(feed, day: date) -> Service:
+    """What each route runs on day. The data's own times are used only where NJ Transit says that
+    they apply: a route whose times aren't known gets none, since wrong ones are worse."""
+    out = Service()
+    if not feed.covers(day) or not ordinary(feed, day):
+        return out
+
+    def hide(route, why, see=GUIDE):
+        out.like[route], out.unknown[route] = None, (why, see)
+
     h = on(day)
-    if h is None or not feed.covers(day) or not ordinary(feed, day):
-        return {}, True
+    if h is None:
+        name = days()[day][0] if day in days() else observed(day)
+        said = None
+        try:
+            about = alerts.about_day(alerts.current()[0], day, "bus")
+            said = about[1] if about else None
+        except LiveDataError:
+            pass
+        why = (f"NJ Transit runs holiday service on {name}, and its guide to which schedule each bus route runs that day "
+               "isn't out or couldn't be read" if name else
+               f"NJ Transit says of that day: \"{said}\", and which routes that means isn't known"
+               if said and kinds_in(said) and kind_of(day) not in kinds_in(said) else None)
+        for route in feed.routes if why else ():
+            hide(route, why)
+        return out
     like = {k: _like(feed, day, k) for k in KINDS}
-    out = {}
+    made = special.services(feed, h)
+    out.final = made is not None
     for route in feed.routes:
         level = h.level(route)
         if level == "No Service":
-            out[route] = None
-        elif level in KINDS and like[level] not in (None, day):
-            out[route] = like[level]
-    made = special.services(feed, h)
-    return out | (made or {}), made is not None
+            out.like[route] = None
+        elif level in KINDS:
+            if like[level] is None:
+                hide(route, f"it runs a {level} schedule that day, and the timetable data has none near it", h.url)
+            elif like[level] != day:
+                out.like[route] = like[level]
+        elif level is None:
+            hide(route, f"NJ Transit's guide for {h.name} doesn't mention it", h.url)
+        elif made is None and h.timetable(route):
+            hide(route, f"its special timetable for {h.name} is still being read; ask again in a minute", h.timetable(route))
+        elif made and route in made:
+            out.like[route] = made[route]
+        elif route not in h.levels and h.timetable(route):  # the 163S, which has the 163's PDF
+            hide(route, f"NJ Transit's special timetable for {h.name} doesn't list it, so it may not run", h.timetable(route))
+        else:
+            hide(route, f"it has a special timetable on {h.name} that this server couldn't read", h.timetable(route) or h.url)
+    return out
 
 
 def prepare(feed, wait: float = 0) -> None:

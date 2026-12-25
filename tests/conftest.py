@@ -130,7 +130,9 @@ def offline(monkeypatch, tmp_path):
         api.cache.clear()
         monkeypatch.setattr(api, "token_file", tmp_path / f"{api.name}.json")
     alerts.cache.clear()
-    BUS._like.clear()
+    BUS._service.clear()
+    BUS.special.clear()
+    monkeypatch.setattr(feeds, "DATA_DIR", tmp_path)
     holidays._failed.clear()
 
 

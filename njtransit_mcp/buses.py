@@ -71,51 +71,46 @@ _LEVELS = {"Sunday": "a Sunday schedule", "Saturday": "a Saturday schedule", "We
 
 def day_notes(feed, day: date, routes: set[str]) -> dict:
     """What's different about day for these routes: a holiday, whose times are already in the
-    results where NJ Transit's holiday guide gives an ordinary schedule for the route (see
-    holidays.py), and a warning where the results can't be right."""
+    results where they're known (see holidays.py), and the routes whose times aren't."""
     if warning := outside_warning(feed, day):
         return warning
     if not holidays.ordinary(feed, day):
         return {}
+    out = {}
+    unknown = feed.service(day).unknown
+    why: dict[str, dict[str, str]] = {}
+    for r in sorted(routes & set(unknown), key=route_order):
+        why.setdefault(unknown[r][0], {})[r] = unknown[r][1]
+    if why:
+        out["times_not_known"] = [{"routes": feed.routes_label(rs), "why": reason,
+                                   "see": rs if len(set(rs.values())) > 1 else next(iter(rs.values()))}
+                                  for reason, rs in why.items()]
     about = alerts.about_day(alerts.current()[0], day, "bus")
     said = about[1] if about else None
     h = holidays.on(day)
     if h is None:
-        return {"warning": f"These times are for an ordinary {when.WEEKDAYS[day.weekday()].capitalize()}, but for "
-                           f"{day.isoformat()} NJ Transit says: \"{said}\" (alert {about[0].id}). They may be wrong; check "
-                           f"{holidays.GUIDE}."} if said else {}
+        if said and not why:
+            out["warning"] = f"For {day.isoformat()} NJ Transit says: \"{said}\" (alert {about[0].id})."
+        return out
     groups: dict[str, set[str]] = {}
-    for r in routes:
+    for r in routes - set(unknown):
         groups.setdefault(h.level(r) or "", set()).add(r)
     parts = [f"{_LEVELS[k]} on {feed.routes_label(v) if len(v) <= 15 else f'{len(v)} routes'}"
              for k, v in sorted(groups.items(), key=lambda kv: -len(kv[1])) if k in _LEVELS]
-    out = {}
     if parts:
         out["holiday_service"] = (f"{h.name}: NJ Transit's holiday guide says {'; '.join(parts)}. The times here already "
                                   f"follow it. {h.url}")
-    special = {r for k, v in groups.items() if k and k not in _LEVELS for r in v}
-    made = {r for r, x in feed.runs_like(day).items() if isinstance(x, str)}
-    warnings = []
-    for some, text in ((special & made, "The times here for {} are from the special timetable made for " + h.name +
-                        "; ones marked estimated are between its main stops, so tell the rider to be early."),
-                       (special - made, "{} has a special timetable on " + h.name + ", which couldn't be read. The times "
-                        "here are its ordinary ones, so send the rider to special_timetables.")):
-        if some:
-            text = text.format(f"route {feed.routes_label(some)}" if len(some) <= 15 else f"{len(some)} routes")
-            if some <= made:
-                out["special_service"] = text
-            else:
-                warnings.append(text[0].upper() + text[1:])
-            if len(some) <= 15:
-                out.setdefault("special_timetables", {}).update(
-                    {r: h.timetable(r) or h.url for r in sorted(some, key=route_order)})
-    if unsaid := groups.get(""):
-        warnings.append(f"The holiday guide doesn't mention route {feed.routes_label(unsaid)}, so its times here are the "
-                        "ordinary ones and may be wrong.")
-    if said and not re.search(rf"\b{h.usual}\b[^.,]*\bschedule", said, re.I):
-        warnings.append(f"NJ Transit contradicts itself about {day.isoformat()}. These times follow its holiday guide "
-                        f"({h.usual} service on most routes), but alert {about[0].id} says: \"{said}\"")
-    return out | ({"warning": " ".join(warnings)} if warnings else {})
+    if special := {r for k, v in groups.items() if k not in _LEVELS for r in v}:
+        out["special_service"] = (
+            f"The times here for {f'route {feed.routes_label(special)}' if len(special) <= 15 else f'{len(special)} routes'} "
+            f"are from the special timetable made for {h.name}; ones marked estimated are between its main stops, so tell "
+            "the rider to be early.")
+        if len(special) <= 15:
+            out["special_timetables"] = {r: h.timetable(r) or h.url for r in sorted(special, key=route_order)}
+    if said and h.usual not in holidays.kinds_in(said):
+        out["warning"] = (f"NJ Transit contradicts itself about {day.isoformat()}. These times follow its holiday guide "
+                          f"({h.usual} service on most routes), but alert {about[0].id} says: \"{said}\"")
+    return out
 
 
 def _find(feed, query: str, route: str | None):
@@ -204,7 +199,10 @@ def service_ahead(corner, routes: set[str], after: datetime, sign: str | None = 
     """Each of these routes' next bus from corner after `after`, by direction, and the days it
     runs there in the next week."""
     found: dict[tuple[str, str], dict] = {}
+    unknown: dict[str, list[str]] = {}
     for d, f, ws, we in _days_ahead(after):
+        for r in routes & set(f.service(d).unknown):
+            unknown.setdefault(r, []).append(d.isoformat())
         c = _same_corner(f, corner)
         for dt, ti, p in f.departures(c, ws, we) if c else ():
             t = f.trips[ti]
@@ -228,10 +226,14 @@ def service_ahead(corner, routes: set[str], after: datetime, sign: str | None = 
                 found[t.route, t.direction]["_days"].add(d.weekday())
     out = []
     for _, e in sorted(found.items(), key=lambda kv: (route_order(kv[0][0]), kv[0][1])):
+        if dark := unknown.get(re.match(r"[A-Z]*\d+", e["route"]).group(0) if e["route"] not in unknown else e["route"]):
+            e["times_not_known_on"] = dark
         e["runs_here"] = when.days_label(e.pop("_days")) + ", judging by the next week"
         out.append({"summary": f"Route {e['route']} toward {e['toward']}: next bus {e['next_bus']}; runs here {e['runs_here']}.", **e})
     for r in sorted(routes - {k[0] for k in found}, key=route_order):
-        out.append({"summary": f"Route {sign or r}: no bus from this stop in the next {AHEAD_DAYS} days.", "route": sign or r, "next_bus": None})
+        out.append({"summary": f"Route {sign or r}: no bus from this stop in the next {AHEAD_DAYS} days"
+                               + (", but its times aren't known on some of them." if r in unknown else "."),
+                    "route": sign or r, "next_bus": None, **({"times_not_known_on": unknown[r]} if r in unknown else {})})
     return out
 
 
@@ -251,6 +253,10 @@ def _by_route(feed, deps, day) -> list[dict]:
         groups.setdefault((t.sign, t.toward), []).append(dt)
     return [{"route": r, "toward": toward, "buses": len(ts), "first": fmt_time_on(ts[0], day), "last": fmt_time_on(ts[-1], day)}
             for (r, toward), ts in sorted(groups.items(), key=lambda kv: (route_order(kv[0][0]), kv[0][1]))]
+
+
+_NOT_KNOWN = ("Routes in times_not_known may run here in this window, but their times that day aren't known, so they're "
+              "left out. Say so and give the link; don't use another day's times.")
 
 
 def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_results) -> dict:
@@ -286,6 +292,8 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
         result["note"] = f"Route {r} doesn't stop at {origin.name}."
         return result
     deps = feed.departures(origin, ws, we, r, sign)
+    hidden = feed.service(day).unknown if feed.covers(day) else {}
+    hidden = {x: hidden[x] for x in ({r} if r else (origin.routes & dest.routes if dest else None) or origin.routes) if x in hidden}
     if dest is None:
         result["departures"] = []
         for dt, ti, p in deps[:max_results]:
@@ -294,10 +302,12 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
         if len(deps) > max_results:
             result["more_available"] = len(deps) - max_results
         result["by_route"] = _by_route(feed, deps, day)
-        idle = ({r} if r else origin.routes) - {feed.trips[ti].route for _, ti, _ in deps}
+        idle = ({r} if r else origin.routes) - {feed.trips[ti].route for _, ti, _ in deps} - set(hidden)
+        if hidden:
+            result["note"] = _NOT_KNOWN
         if idle:
-            result["note"] = (f"No {sign or feed.routes_label(idle)} buses leave {origin.name} in this window in any direction; "
-                              "later_service has the next one and the days it runs.")
+            result["note"] = (result.get("note", "") + f" No {sign or feed.routes_label(idle)} buses leave {origin.name} in this window in any direction; "
+                              "later_service has the next one and the days it runs.").strip()
             result["later_service"] = service_ahead(origin, idle, we, sign)
         result |= route_alerts({r} if r else origin.routes, day)
         if feed.stop_numbered(from_stop) is not None and len({feed.st_stop[p] for _, _, p in deps}) > 1:
@@ -326,12 +336,16 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
                                  if "routes_stopping_nearby" in result else ""))
             if nxt:
                 result["next_trip"] = nxt
+            if hidden:
+                result["note"] = _NOT_KNOWN + (" next_trip is the next one whose time is known." if nxt else "")
+        if rides and hidden:
+            result["note"] = _NOT_KNOWN
         result |= route_alerts({feed.trips[x.trip].route for x in rides} or shared, day)
     result["schedule_source"] = feed.summary()
     return result
 
 
-def _live(feed, corner, deps) -> tuple[dict[int, live.LiveBus], list[tuple[str, live.LiveBus]], str | None, list[str]]:
+def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.LiveBus], list[tuple[str, live.LiveBus]], str | None, list[str]]:
     """Match NJ Transit's live boards for the stops at corner to timetable departures.
     Returns ({stop-time position: live bus}, [(stop id, bus)] not matched, error, messages)."""
     order: list[int] = []
@@ -339,6 +353,8 @@ def _live(feed, corner, deps) -> tuple[dict[int, live.LiveBus], list[tuple[str, 
     for dt, _, p in deps:
         if dt <= soon and feed.st_stop[p] not in order:
             order.append(feed.st_stop[p])
+    if all_stops:  # buses the timetable can't tell about today
+        order += [s for s in corner.stops if s not in order]
     matched, extra, messages = {}, [], []
     for s in order[:MAX_STOP_BOARDS]:
         stop_id = feed.stops[s]["stop_id"]
@@ -382,7 +398,8 @@ def departures(stop, route, count) -> dict:
     if r and r not in corner.routes:
         return result | {"note": f"Route {r} doesn't stop at {corner.name}."}
     deps = feed.departures(corner, now - LATE_LOOKBACK, now + timedelta(hours=6), r, sign)
-    matched, extra, error, messages = _live(feed, corner, deps) if deps else ({}, [], None, [])
+    hidden = {x for x in ({r} if r else corner.routes) if x in feed.service(now.date()).unknown}
+    matched, extra, error, messages = _live(feed, corner, deps, bool(hidden)) if deps or hidden else ({}, [], None, [])
     rows = []
     for dt, ti, p in deps:
         b = matched.get(p)
@@ -427,7 +444,11 @@ def departures(stop, route, count) -> dict:
     if messages:
         result["stop_messages"] = messages
     routes = {r} if r else corner.routes
-    if not rows:
+    if hidden:
+        result["note"] = _NOT_KNOWN + (" Live buses are still listed." if extra else "")
+        if not rows:
+            result["later_service"] = service_ahead(corner, routes, now + timedelta(hours=6), sign)
+    elif not rows:
         result["note"] = "No buses from this stop in the next six hours; later_service has the next ones."
         result["later_service"] = service_ahead(corner, routes, now + timedelta(hours=6), sign)
     else:
