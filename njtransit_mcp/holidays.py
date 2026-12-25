@@ -4,7 +4,7 @@ NJ Transit's bus timetable data has no holidays: Christmas on a Friday is an ord
 it. The Holiday Service Guide on njtransit.com says what really runs, with a page for each
 day and a row for each route: "163 | Sunday | Regular Sunday-See Printed Timetable", "23 | No
 Service", or "126 | Web Special" with a PDF of a timetable made for that day. So a route that
-runs a Sunday schedule gets a nearby Sunday's times, and a special one is flagged with its PDF.
+runs a Sunday schedule gets a nearby Sunday's times, and special.py reads the PDFs.
 """
 
 from __future__ import annotations
@@ -18,9 +18,10 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from urllib.parse import urljoin
 
+from transit_core import when
 from transit_core.cache import LiveDataError
 
-from . import alerts
+from . import alerts, special
 
 log = logging.getLogger(__name__)
 GUIDE = "https://www.njtransit.com/holiday-service-guide"
@@ -139,12 +140,12 @@ def _like(feed, day: date, kind: str) -> date | None:
     return next((d for d in near if kind_of(d) == kind and d not in known and feed.covers(d)), None)
 
 
-def runs_like(feed, day: date) -> dict[str, date | None]:
-    """{route: the day whose timetable it runs on this one, None for no service}, for the
-    routes that don't run day's own."""
+def runs_like(feed, day: date) -> tuple[dict[str, date | str | None], bool]:
+    """({route: the day whose timetable it runs on this one, or the service made for it from its
+    PDF, or None for no service}, whether that's final), for the routes that don't run day's own."""
     h = on(day)
     if h is None or not feed.covers(day) or not ordinary(feed, day):
-        return {}
+        return {}, True
     like = {k: _like(feed, day, k) for k in KINDS}
     out = {}
     for route in feed.routes:
@@ -153,4 +154,12 @@ def runs_like(feed, day: date) -> dict[str, date | None]:
             out[route] = None
         elif level in KINDS and like[level] not in (None, day):
             out[route] = like[level]
-    return out
+    made = special.services(feed, h)
+    return out | (made or {}), made is not None
+
+
+def prepare(feed, wait: float = 0) -> None:
+    """Start reading the special timetables for coming holidays, before anyone asks."""
+    for day in days():
+        if day >= when.now().date() and (h := on(day)) and feed.covers(day) and ordinary(feed, day):
+            special.services(feed, h, wait)

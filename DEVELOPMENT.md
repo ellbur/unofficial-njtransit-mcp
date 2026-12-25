@@ -21,6 +21,7 @@
 | `alerts.py` | Advisories, and which ones matter to a trip |
 | `live.py` | The two live APIs and their login |
 | `holidays.py` | What each bus route runs on a holiday |
+| `pdf_tables.py`, `special.py` | Holiday timetables that are only PDFs: reading them, and matching them to stops |
 | `trains.py`, `buses.py`, `place_tools.py` | What the tools do |
 | `server.py` | The tools' descriptions, which are what an agent reads |
 
@@ -81,10 +82,18 @@ its town from Census outlines (`towns.json`, made by `tools/make_towns.py`).
 **The bus timetable has no holidays.** In the data, Christmas on a Friday is an ordinary Friday (the rail
 data is right). NJ Transit's [Holiday Service Guide](https://www.njtransit.com/holiday-service-guide) has a page
 for each holiday with every route's service, which `holidays.py` reads. Routes on a Sunday or Saturday schedule
-get the times of a nearby ordinary one, and routes with no service are left out. Some routes have a timetable
-made for the day, in a PDF: those keep their ordinary times, with a warning and a link. If the guide can't be read,
+get the times of a nearby ordinary one, and routes with no service are left out. If the guide can't be read,
 results only warn, quoting the holiday advisory. If the data ever includes holidays, the guide is ignored.
 The guide and advisories can disagree (December 26, 2026): results follow the guide and say so.
+
+**Some holiday timetables are only PDFs.** On New Year's Eve 2026, 78 routes had a timetable made for the day.
+`pdf_tables.py` reads them, and refuses one with the wrong date or with a time it couldn't place in the table.
+They list only main stops, so `special.py` matches each bus to the most similar ordinary one and estimates the
+stops between (`estimated` in results). About 1% of printed times are at a stop the matched bus's route in the
+data doesn't list; those are dropped. A PDF that can't be read leaves its route with ordinary times, a warning
+and the link. The server reads coming holidays' PDFs when it starts, which takes half a minute, and
+`--refresh-feeds` does it too. They're kept in the data directory for 60 days, so a correction NJ Transit makes
+within that time is missed: delete `special-timetables` there to read them again.
 
 **The other way's stop is around the corner.** Buses one way often use the next street, so when a stop has
 no bus, or few, from where the rider is, `routes_stopping_nearby` has those that stop within 600 m.

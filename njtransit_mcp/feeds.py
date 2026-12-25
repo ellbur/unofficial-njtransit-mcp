@@ -383,13 +383,15 @@ class BusFeed(bus.BusFeed):
     def __init__(self, *args):
         super().__init__(*args)
         self._like: dict[date, tuple[float, dict]] = {}
+        self.special: dict[date, dict[str, str]] = {}  # see special.py
 
     def runs_like(self, day):
         from . import holidays  # which reads pages the way alerts.py does, and that needs this module
 
         hit = self._like.get(day)
         if hit is None or hit[0] < time.monotonic():
-            hit = self._like[day] = (time.monotonic() + 300, holidays.runs_like(self, day))
+            like, final = holidays.runs_like(self, day)
+            hit = self._like[day] = (time.monotonic() + (300 if final else 5), like)
         return hit[1]
 
     def hub_of(self, stop):

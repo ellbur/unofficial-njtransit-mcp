@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import threading
 from typing import Annotated, Literal
 
 import anyio
@@ -13,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
-from . import alerts, buses, place_tools, trains
+from . import alerts, buses, holidays, place_tools, trains
 from .feeds import FEEDS, LINES, resolve_lines
 
 log = logging.getLogger("njtransit_mcp")
@@ -56,7 +57,8 @@ Orange counties.
 - Bus stops are corners, in either order ("Main St at Broad St, Paterson"), terminals, or the
   number on the stop's sign. The same corner exists in many towns, so include the town.
   A to_stop can be a whole town. On holidays, holiday_service in bus results says which
-  kind of schedule the times follow: mention it. Pass on a warning, and special_timetables links. routes_stopping_nearby has buses that
+  kind of schedule the times follow: mention it. Times marked estimated are between a special
+  timetable's main stops: say they're approximate. Pass on a warning. routes_stopping_nearby has buses that
   stop a short walk from where the rider asked.
   board_stop_id is the number on the sign of the stop the bus leaves from; board_stop_where is
   the side of the street, worked out from how the buses run. If it's missing, you can't tell.
@@ -288,6 +290,13 @@ mcp = MCPServer(name="njtransit", title="NJ Transit trains, light rail and buses
 register(mcp)
 
 
+def _prepare_holidays() -> None:
+    try:
+        holidays.prepare(FEEDS.get("bus"))
+    except Exception:
+        log.exception("Coming holidays' timetables couldn't be prepared; they'll be read when asked for")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="NJ Transit MCP server")
     p.add_argument("--transport", choices=["stdio", "http"], default=os.environ.get("MCP_TRANSPORT", "stdio"))
@@ -301,6 +310,7 @@ def main() -> None:
         for kind in FEEDS.sources:
             FEEDS.refresh(kind)
             log.info("%s timetable: %s", kind, FEEDS.get(kind).summary())
+        holidays.prepare(FEEDS.get("bus"), wait=600)
         return
     # Load (and if needed download) the timetables now, so the first question is fast.
     for kind in FEEDS.sources:
@@ -308,6 +318,7 @@ def main() -> None:
             log.info("%s timetable: %s", kind, FEEDS.get(kind).summary())
         except RuntimeError as e:
             log.warning("%s", e)
+    threading.Thread(target=_prepare_holidays, daemon=True).start()
     if args.transport == "stdio":
         anyio.run(mcp.run_stdio_async)
     else:

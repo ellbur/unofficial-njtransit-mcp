@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 _ABBREV = [(re.compile(rf"\b(?:{p})\b"), r) for p, r in [
     ("street|str", "st"), ("avenue|ave|aves|avenues", "av"), ("lane", "ln"), ("road", "rd"), ("drive", "dr"),
@@ -18,6 +19,7 @@ _ABBREV = [(re.compile(rf"\b(?:{p})\b"), r) for p, r in [
 ]]
 
 
+@lru_cache(maxsize=65536)
 def normalize(name: str) -> str:
     s = name.lower().replace("&", " and ").replace("'", "").replace("’", "")
     s = re.sub(r"[^a-z0-9 ]+", " ", s)

@@ -94,14 +94,21 @@ def day_notes(feed, day: date, routes: set[str]) -> dict:
         out["holiday_service"] = (f"{h.name}: NJ Transit's holiday guide says {'; '.join(parts)}. The times here already "
                                   f"follow it. {h.url}")
     special = {r for k, v in groups.items() if k and k not in _LEVELS for r in v}
+    made = {r for r, x in feed.runs_like(day).items() if isinstance(x, str)}
     warnings = []
-    if special:
-        warnings.append(f"Route {feed.routes_label(special)} has a special timetable on {h.name}. The times here are "
-                        "its ordinary ones, so send the rider to special_timetables." if len(special) <= 15 else
-                        f"{len(special)} routes have special timetables on {h.name}. The times here are their ordinary "
-                        "ones: ask with route to get a route's special timetable.")
-        if len(special) <= 15:
-            out["special_timetables"] = {r: h.timetable(r) or h.url for r in sorted(special, key=route_order)}
+    for some, text in ((special & made, "The times here for {} are from the special timetable made for " + h.name +
+                        "; ones marked estimated are between its main stops, so tell the rider to be early."),
+                       (special - made, "{} has a special timetable on " + h.name + ", which couldn't be read. The times "
+                        "here are its ordinary ones, so send the rider to special_timetables.")):
+        if some:
+            text = text.format(f"route {feed.routes_label(some)}" if len(some) <= 15 else f"{len(some)} routes")
+            if some <= made:
+                out["special_service"] = text
+            else:
+                warnings.append(text[0].upper() + text[1:])
+            if len(some) <= 15:
+                out.setdefault("special_timetables", {}).update(
+                    {r: h.timetable(r) or h.url for r in sorted(some, key=route_order)})
     if unsaid := groups.get(""):
         warnings.append(f"The holiday guide doesn't mention route {feed.routes_label(unsaid)}, so its times here are the "
                         "ordinary ones and may be wrong.")
@@ -137,6 +144,8 @@ def bus_dict(feed, ti: int, p: int, depart: datetime, day: date | None) -> dict:
          "board_stop_id": feed.stops[stop]["stop_id"], "board_stop": feed.stops[stop]["name"]}
     if where := feed.where(stop):
         d["board_stop_where"] = where
+    if p in feed.estimated:
+        d["estimated"] = True
     if trip.note:
         d["fare_note"] = "exact fare only" if trip.note == "exact fare" else trip.note
     return d
@@ -157,6 +166,8 @@ def ride_dict(feed, r, origin, dest, day) -> dict:
             d["last_stop_in_town"] = {"stop": row["name"], "stop_id": row["stop_id"], "arrive": fmt_time_on(
                 r.arrive + timedelta(seconds=feed.st_time[end] - feed.st_time[r.alight]), day)}
     d["arrive"] = fmt_time_on(r.arrive, day)
+    if r.alight in feed.estimated:
+        d["arrive_estimated"] = True
     d["duration_min"] = round((r.arrive - r.depart).total_seconds() / 60)
     return {"summary": f"Route {d['route']} toward {d['toward']} leaves {origin.name} at {d['depart']}, arrives at "
                        f"{d['get_off_at']} at {d['arrive']}.", **d}

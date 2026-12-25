@@ -17,10 +17,11 @@ import json
 import math
 import re
 import sys
+import threading
 import zipfile
 from array import array
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Callable
@@ -193,9 +194,36 @@ class BusFeed(ServiceCalendar):
         stops with their own names, but riders mean all of them."""
         return None
 
-    def runs_like(self, day: date) -> dict[str, date | None]:
+    def add_trips(self, service_id: str, trips: list[tuple[int, list[int], list[bool]]]) -> None:
+        """Add buses that aren't in the download: (a trip it copies the route, sign and stops of, its
+        time at each stop, which of them are estimates). They run on days whose runs_like names service_id."""
+        with self._adding:
+            for like, times, estimated in trips:
+                ti, first = len(self.trips), len(self.st_time)
+                a, n = self.trip_first[like], self.trip_count[like]
+                self.st_trip.extend([ti] * n)
+                self.st_stop.extend(self.st_stop[a:a + n])
+                self.st_flags.extend(self.st_flags[a:a + n])
+                self.st_time.extend(times)
+                self.trip_first.append(first)
+                self.trip_count.append(n)
+                self.trips.append(replace(self.trips[like], trip_id=f"{service_id} {ti}", service_id=service_id))
+                for k in range(n):
+                    if estimated[k]:
+                        self.estimated.add(first + k)
+                    self._added_at[self.st_stop[first + k]].append(first + k)
+
+    def is_added(self, trip: int) -> bool:
+        return trip >= self._downloaded
+
+    def positions(self, stop: int) -> list[int]:
+        """The stop-time positions at a stop."""
+        return [*self.stop_pos[self.stop_start[stop]:self.stop_start[stop + 1]], *self._added_at.get(stop, ())]
+
+    def runs_like(self, day: date) -> dict[str, date | str | None]:
         """Routes that don't run day's timetable on day, for feeds that leave out holidays:
-        {route: the day whose timetable it runs instead, or None for no service}."""
+        {route: the day whose timetable it runs instead, a service_id from add_trips, or None for
+        no service}."""
         return {}
 
     def __init__(self, blob: bytes, source: str = "", fetched_at: float | None = None):
@@ -215,6 +243,10 @@ class BusFeed(ServiceCalendar):
         for s in self.stops:
             s["lat"], s["lon"] = float(s["lat"]), float(s["lon"])
         self.stop_index = {s["stop_id"]: i for i, s in enumerate(self.stops)}
+        self._downloaded = len(self.trips)
+        self._adding = threading.Lock()
+        self._added_at: dict[int, list[int]] = defaultdict(list)
+        self.estimated: set[int] = set()  # stop-time positions whose time is an estimate
         self._where: dict[int, str | None] = {}
         self._towns: dict[str, str] | None = None
         self._route_index = {r.lower(): r for r in self.routes}
@@ -402,10 +434,11 @@ class BusFeed(ServiceCalendar):
         d = start.date() - timedelta(days=1)
         while d <= end.date():
             on, base = self.services_on(d), service_dt(d, 0)
-            instead = {r: self.services_on(x) if x else frozenset() for r, x in self.runs_like(d).items()}
+            instead = {r: frozenset([x]) if isinstance(x, str) else self.services_on(x) if x else frozenset()
+                       for r, x in self.runs_like(d).items()}
             lo, hi = (start - base).total_seconds(), (end - base).total_seconds()
             for s in corner.stops:
-                for p in self.stop_pos[self.stop_start[s]:self.stop_start[s + 1]]:
+                for p in self.positions(s):
                     if not lo <= self.st_time[p] <= hi or self.st_flags[p] & NO_PICKUP:
                         continue
                     ti = self.st_trip[p]

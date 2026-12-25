@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "mcp>=2.3,<3",
     "anyio>=4",
+    "pdfminer.six>=20240706",
 ]
 
 [project.optional-dependencies]
