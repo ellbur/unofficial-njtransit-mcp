@@ -193,6 +193,11 @@ class BusFeed(ServiceCalendar):
         stops with their own names, but riders mean all of them."""
         return None
 
+    def runs_like(self, day: date) -> dict[str, date | None]:
+        """Routes that don't run day's timetable on day, for feeds that leave out holidays:
+        {route: the day whose timetable it runs instead, or None for no service}."""
+        return {}
+
     def __init__(self, blob: bytes, source: str = "", fetched_at: float | None = None):
         super().__init__(source, fetched_at)
         with zipfile.ZipFile(io.BytesIO(blob)) as z:
@@ -397,6 +402,7 @@ class BusFeed(ServiceCalendar):
         d = start.date() - timedelta(days=1)
         while d <= end.date():
             on, base = self.services_on(d), service_dt(d, 0)
+            instead = {r: self.services_on(x) if x else frozenset() for r, x in self.runs_like(d).items()}
             lo, hi = (start - base).total_seconds(), (end - base).total_seconds()
             for s in corner.stops:
                 for p in self.stop_pos[self.stop_start[s]:self.stop_start[s + 1]]:
@@ -404,7 +410,7 @@ class BusFeed(ServiceCalendar):
                         continue
                     ti = self.st_trip[p]
                     t = self.trips[ti]
-                    if t.service_id not in on or (route and t.route != route) or (sign and t.sign != sign):
+                    if t.service_id not in instead.get(t.route, on) or (route and t.route != route) or (sign and t.sign != sign):
                         continue
                     if p < self.trip_first[ti] + self.trip_count[ti] - 1:
                         out.append((base + timedelta(seconds=self.st_time[p]), ti, p))

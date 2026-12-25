@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from njtransit_mcp import alerts, feeds, live
+from njtransit_mcp import alerts, feeds, holidays, live
 from transit_core import bus, when
 
 NOW = datetime(2026, 12, 28, 8, 0, tzinfo=when.TZ)  # a Monday
@@ -130,6 +130,8 @@ def offline(monkeypatch, tmp_path):
         api.cache.clear()
         monkeypatch.setattr(api, "token_file", tmp_path / f"{api.name}.json")
     alerts.cache.clear()
+    BUS._like.clear()
+    holidays._failed.clear()
 
 
 @pytest.fixture

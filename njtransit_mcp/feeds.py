@@ -11,6 +11,7 @@ What's peculiar to these feeds:
   the Northeast Corridor at Trenton). Stations both serve are one station here, and so are
   Secaucus's two levels.
 - There's no calendar.txt or feed_info.txt: only a list of dates for each service.
+- The bus feed ignores holidays (the rail one doesn't); holidays.py makes up for it.
 - Buses' stops have no town, and corners like Main St at Broad St are all over the state.
   towns.json has the towns' outlines, from the Census Bureau (tools/make_towns.py).
 """
@@ -21,8 +22,10 @@ import io
 import json
 import os
 import re
+import time
 import zipfile
 from dataclasses import dataclass
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
@@ -376,6 +379,18 @@ class BusFeed(bus.BusFeed):
         ("Wildwood Bus Terminal", 38.9880, -74.8170, 1500, r"wildwood bus terminal"),
         ("Newark Airport", 40.6900, -74.1770, 2500, r"^terminal [abc]$|newark airport"),
     ]]
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._like: dict[date, tuple[float, dict]] = {}
+
+    def runs_like(self, day):
+        from . import holidays  # which reads pages the way alerts.py does, and that needs this module
+
+        hit = self._like.get(day)
+        if hit is None or hit[0] < time.monotonic():
+            hit = self._like[day] = (time.monotonic() + 300, holidays.runs_like(self, day))
+        return hit[1]
 
     def hub_of(self, stop):
         return next((name for name, lat, lon, m, pattern in self.HUBS

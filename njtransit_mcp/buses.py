@@ -13,7 +13,7 @@ from transit_core.places import walk_minutes
 from transit_core.names import normalize
 from transit_core.when import fmt_time, fmt_time_on
 
-from . import alerts, live
+from . import alerts, holidays, live
 from .feeds import FEEDS
 from .trains import outside_warning, station_error
 
@@ -51,7 +51,7 @@ def find_stop(query, route) -> dict:
 
 def route_alerts(routes: set[str], day: date) -> dict:
     known, note = alerts.current()
-    # The holiday notice is in the warning on its days (day_warning), and noise on others.
+    # day_notes covers the holiday notice on its days, and it's noise on others.
     about = alerts.about_day(known, day, "bus")
     found = [a for a in alerts.for_routes(known, routes) if not alerts.another_day(a, day)
              and not (about and about[1] and a is about[0])]
@@ -65,37 +65,50 @@ def route_alerts(routes: set[str], day: date) -> dict:
     return out
 
 
-def _kind(day: date) -> str:
-    return {5: "Saturday", 6: "Sunday"}.get(day.weekday(), "weekday")
+_LEVELS = {"Sunday": "a Sunday schedule", "Saturday": "a Saturday schedule", "Weekday": "a weekday schedule",
+           "No Service": "no service"}
 
 
-def day_warning(feed, day: date) -> dict:
-    """The bus timetable data has no holidays: Christmas on a Friday is an ordinary Friday in
-    it. NJ Transit says what really runs in an advisory, so quote that, and name a day whose
-    times are the kind it describes."""
+def day_notes(feed, day: date, routes: set[str]) -> dict:
+    """What's different about day for these routes: a holiday, whose times are already in the
+    results where NJ Transit's holiday guide gives an ordinary schedule for the route (see
+    holidays.py), and a warning where the results can't be right."""
     if warning := outside_warning(feed, day):
         return warning
-    known, _ = alerts.current()
-    about = alerts.about_day(known, day, "bus")
-    if about is None or about[1] is None or feed.services_on(day) not in [feed.services_on(day + timedelta(weeks=k)) for k in (-2, -1, 1, 2)]:
+    if not holidays.ordinary(feed, day):
         return {}
-    a, said = about
-    text = alerts.details(a) or ""
-    ordinary = "an ordinary " + when.WEEKDAYS[day.weekday()].capitalize()
-    kinds = [k for k in ("Sunday", "Saturday", "weekday") if re.search(rf"\b{k}\b[^.,]*\bschedule", said)]
-    out = f"These times are for {ordinary}, but for {day.isoformat()} NJ Transit says: \"{said}\" (alert {a.id})."
-    if _kind(day) in kinds:
-        return {"warning": out + " Some trips may not run."}
-    examples = {}
-    for k in range(1, 15):
-        d = day + timedelta(days=k)
-        if _kind(d) in kinds and feed.covers(d) and not alerts.day_statement(text, d, "bus"):
-            examples.setdefault(_kind(d), d)
-    if examples:
-        out += (" Expect different times, and some routes not to run. For the kind of schedule it describes, ask "
-                "bus_schedule for " + " or ".join(f"{d.isoformat()} (a {k})" for k, d in examples.items())
-                + ", and call those times likely, not certain.")
-    return {"warning": out}
+    about = alerts.about_day(alerts.current()[0], day, "bus")
+    said = about[1] if about else None
+    h = holidays.on(day)
+    if h is None:
+        return {"warning": f"These times are for an ordinary {when.WEEKDAYS[day.weekday()].capitalize()}, but for "
+                           f"{day.isoformat()} NJ Transit says: \"{said}\" (alert {about[0].id}). They may be wrong; check "
+                           f"{holidays.GUIDE}."} if said else {}
+    groups: dict[str, set[str]] = {}
+    for r in routes:
+        groups.setdefault(h.level(r) or "", set()).add(r)
+    parts = [f"{_LEVELS[k]} on {feed.routes_label(v) if len(v) <= 15 else f'{len(v)} routes'}"
+             for k, v in sorted(groups.items(), key=lambda kv: -len(kv[1])) if k in _LEVELS]
+    out = {}
+    if parts:
+        out["holiday_service"] = (f"{h.name}: NJ Transit's holiday guide says {'; '.join(parts)}. The times here already "
+                                  f"follow it. {h.url}")
+    special = {r for k, v in groups.items() if k and k not in _LEVELS for r in v}
+    warnings = []
+    if special:
+        warnings.append(f"Route {feed.routes_label(special)} has a special timetable on {h.name}. The times here are "
+                        "its ordinary ones, so send the rider to special_timetables." if len(special) <= 15 else
+                        f"{len(special)} routes have special timetables on {h.name}. The times here are their ordinary "
+                        "ones: ask with route to get a route's special timetable.")
+        if len(special) <= 15:
+            out["special_timetables"] = {r: h.timetable(r) or h.url for r in sorted(special, key=route_order)}
+    if unsaid := groups.get(""):
+        warnings.append(f"The holiday guide doesn't mention route {feed.routes_label(unsaid)}, so its times here are the "
+                        "ordinary ones and may be wrong.")
+    if said and not re.search(rf"\b{h.usual}\b[^.,]*\bschedule", said, re.I):
+        warnings.append(f"NJ Transit contradicts itself about {day.isoformat()}. These times follow its holiday guide "
+                        f"({h.usual} service on most routes), but alert {about[0].id} says: \"{said}\"")
+    return out | ({"warning": " ".join(warnings)} if warnings else {})
 
 
 def _find(feed, query: str, route: str | None):
@@ -188,8 +201,20 @@ def service_ahead(corner, routes: set[str], after: datetime, sign: str | None = 
                 continue
             e = found.setdefault((t.route, t.direction), {"route": sign or t.route, "toward": t.toward, "next_bus": when.fmt_when(dt),
                                                           "board_stop_id": f.stops[f.st_stop[p]]["stop_id"], "_days": set()})
-            if d > after.date():  # whole days only
+            if d > after.date() and not f.runs_like(d):  # whole days only, and not holidays
                 e["_days"].add(d.weekday())
+    for k in range(1, AHEAD_DAYS + 1):  # a holiday's weekday, from the next ordinary week
+        d = after.date() + timedelta(days=k)
+        if not FEEDS.get("bus", d).runs_like(d):
+            continue
+        while (f := FEEDS.get("bus", d)).runs_like(d):
+            d += timedelta(weeks=1)
+        midnight = datetime.combine(d, dtime(0, 0), when.TZ)
+        c = _same_corner(f, corner)
+        for dt, ti, _ in f.departures(c, midnight, midnight + timedelta(days=1)) if c else ():
+            t = f.trips[ti]
+            if dt.date() == d and (t.route, t.direction) in found and (not sign or t.sign == sign):
+                found[t.route, t.direction]["_days"].add(d.weekday())
     out = []
     for _, e in sorted(found.items(), key=lambda kv: (route_order(kv[0][0]), kv[0][1])):
         e["runs_here"] = when.days_label(e.pop("_days")) + ", judging by the next week"
@@ -244,7 +269,8 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
     max_results = max(1, min(max_results, 80))
     result = {"from": origin.name, **({"to": dest.name} if dest else {"routes": feed.routes_label(origin.routes)}),
               "date": day.isoformat(), "weekday": when.WEEKDAYS[day.weekday()].capitalize(),
-              "window": when.fmt_window(ws, we), **day_warning(feed, day)}
+              "window": when.fmt_window(ws, we),
+              **day_notes(feed, day, {r} if r else (origin.routes & dest.routes if dest else None) or origin.routes)}
     if r and r not in origin.routes:
         result["note"] = f"Route {r} doesn't stop at {origin.name}."
         return result
@@ -341,7 +367,7 @@ def departures(stop, route, count) -> dict:
         return station_error(e)
     now, count = when.now(), max(1, min(count, 40))
     result: dict = {"stop": corner.name, "routes": feed.routes_label(corner.routes), "as_of": fmt_time(now),
-                    **day_warning(feed, now.date())}
+                    **day_notes(feed, now.date(), {r} if r else corner.routes)}
     if r and r not in corner.routes:
         return result | {"note": f"Route {r} doesn't stop at {corner.name}."}
     deps = feed.departures(corner, now - LATE_LOOKBACK, now + timedelta(hours=6), r, sign)

@@ -55,8 +55,8 @@ Orange counties.
   schedules, closures, buses replacing trains), get its text: service_alerts(alert_id=...).
 - Bus stops are corners, in either order ("Main St at Broad St, Paterson"), terminals, or the
   number on the stop's sign. The same corner exists in many towns, so include the town.
-  A to_stop can be a whole town. Bus results with a warning about the day (holidays) may have
-  the wrong times: pass that on, and follow what it says. routes_stopping_nearby has buses that
+  A to_stop can be a whole town. On holidays, holiday_service in bus results says which
+  kind of schedule the times follow: mention it. Pass on a warning, and special_timetables links. routes_stopping_nearby has buses that
   stop a short walk from where the rider asked.
   board_stop_id is the number on the sign of the stop the bus leaves from; board_stop_where is
   the side of the street, worked out from how the buses run. If it's missing, you can't tell.

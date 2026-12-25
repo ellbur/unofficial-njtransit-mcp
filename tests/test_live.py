@@ -1,9 +1,9 @@
 """Live data and alerts laid over the timetable, against a stand-in for NJ Transit's APIs."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
-from conftest import NOW, board_item, clock, stop_row
-from njtransit_mcp import alerts, buses, live, server, trains
+from conftest import BUS, NOW, board_item, clock, stop_row
+from njtransit_mcp import alerts, buses, holidays, live, server, trains
 from transit_core import when
 
 CANCELLED = ("NEC train #3833, the 8:10 AM departure from PSNY, scheduled to arrive into Trenton at 9:28 AM is cancelled "
@@ -177,11 +177,43 @@ NOTICE = """<article><p>Holiday Service</p><p>Rail:</p><p>Thursday, December 31:
 <p>Friday, January 1: Most buses will operate on a Saturday schedule.</p></article>"""
 
 
-def test_holiday_the_bus_timetable_does_not_have(advisories):
+def test_holiday_known_only_from_an_alert(advisories):
     advisories("all", [("NJ TRANSIT Holiday Service - Tuesday, December 29, 2026, to Friday, January 1, 2027", "Dec 15, 2026 01:00:00 PM", "x")])
     advisories.pages["/node/100"] = NOTICE.encode()
     r = buses.schedule("PABT", "stop 27328", "2026-12-30", None, None, None, 5)
-    assert "ordinary Wednesday" in r["warning"] and "Sunday schedule" in r["warning"] and "2027-01-03 (a Sunday)" in r["warning"]
+    assert "ordinary Wednesday" in r["warning"] and "Sunday schedule" in r["warning"]
     assert "warning" not in buses.schedule("PABT", "stop 27328", "2026-12-29", None, None, None, 5)  # it says nothing of the 29th
     r = trains.schedule("NYP", "Trenton", "2026-12-31", None, None, None, 1)
     assert "Early trains. After 6:30 PM, extra trains." in r["special_service"] and "Sunday" not in r["special_service"]
+
+
+GUIDE = """<a href="/eve"><b>New Year&#8217;s Eve</b> 12/31/26</a> <a href="/after">Day After 12/30/2026</a>
+<a href="/old">Christmas Day 12/29/2026</a> <a href="https://elsewhere.example/">Trap 12/28/2026</a>"""
+ROW = "<tr><td>{}</td><td>Somewhere</td><td>{}</td><td>{}</td></tr>"
+
+
+def guide(advisories, eve, after="<h1>Day After 12/30/26</h1>All other NJT lines will run their regular Saturday service on 12/30/26."):
+    advisories.pages |= {"/holiday-service-guide": GUIDE.encode(), "/eve": f"<h1>New Year's Eve 12/31/2026</h1><table>{eve}</table>".encode(),
+                         "/after": after.encode(), "/old": b"<h1>Christmas Day 12/25/2025</h1>"}
+
+
+def test_holiday_guide_changes_each_route(advisories):
+    guide(advisories, ROW.format("161", "No Service", "") + ROW.format("165", "Web Special", '<a href="https://content.njtransit.com/NYE165.pdf">x</a>'))
+    r = buses.schedule("PABT", None, "2026-12-31", None, None, None, 9)
+    assert "161" not in str(r.get("holiday_service")) and "warning" not in r  # not one ordinary schedule: not believed
+    alerts.cache.clear()
+    BUS._like.clear()
+    guide(advisories, ROW.format("161", "No Service", "") + ROW.format("165", "Web Special", '<a href="https://content.njtransit.com/NYE165.pdf">x</a>')
+          + ROW.format("999", "Weekday", ""))
+    r = buses.schedule("PABT", None, "2026-12-31", None, None, None, 9)
+    assert [d["route"] for d in r["departures"]] == ["165"]
+    assert "no service on 161" in r["holiday_service"]
+    assert r["special_timetables"] == {"165": "https://content.njtransit.com/NYE165.pdf"} and "special timetable" in r["warning"]
+
+
+def test_holiday_with_another_days_schedule(advisories):
+    guide(advisories, "")
+    r = buses.schedule("PABT", None, "2026-12-30", None, None, None, 9)
+    assert r["departures"] == [] and "a Saturday schedule on 161, 165" in r["holiday_service"]  # the made-up buses run on weekdays
+    assert holidays.on(date(2026, 12, 29)) is None and holidays.on(date(2026, 12, 28)) is None
+    assert BUS.runs_like(date(2026, 12, 30)) == {"161": date(2027, 1, 2), "165": date(2027, 1, 2)}

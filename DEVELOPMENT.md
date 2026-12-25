@@ -20,6 +20,7 @@
 | `feeds.py` | Where the timetables are, and rider names for lines, stations, stops and signs |
 | `alerts.py` | Advisories, and which ones matter to a trip |
 | `live.py` | The two live APIs and their login |
+| `holidays.py` | What each bus route runs on a holiday |
 | `trains.py`, `buses.py`, `place_tools.py` | What the tools do |
 | `server.py` | The tools' descriptions, which are what an agent reads |
 
@@ -30,6 +31,7 @@ A server for several agencies can call each one's `register(server, prefix)`.
 | Source | Login | Used for |
 |---|---|---|
 | [rail_data.zip, bus_data.zip](https://content.njtransit.com/public/developers-resources/rail_data.zip) (GTFS) | no | timetables; the rail one includes light rail |
+| Holiday Service Guide on njtransit.com | no | which schedule each bus route runs on a holiday |
 | RSS advisories on njtransit.com | no | alerts, including trains cancelled today |
 | RailData API (`raildata.njtransit.com`) | yes | station boards, stop times of a train, positions |
 | BUSDATA API (`pcsdata.njtransit.com`, BUSDV2) | yes | bus boards with gates and crowding, positions |
@@ -77,9 +79,12 @@ kept, marked `on_live_board: false`, if it hasn't left.
 its town from Census outlines (`towns.json`, made by `tools/make_towns.py`).
 
 **The bus timetable has no holidays.** In the data, Christmas on a Friday is an ordinary Friday (the rail
-data is right). NJ Transit says what runs in an advisory, so on those days results quote its line for that
-day as a `warning`, and name a date with the kind of schedule it describes (`day_warning`, `day_statement`).
-The times themselves aren't changed, since the advisory says "most routes".
+data is right). NJ Transit's [Holiday Service Guide](https://www.njtransit.com/holiday-service-guide) has a page
+for each holiday with every route's service, which `holidays.py` reads. Routes on a Sunday or Saturday schedule
+get the times of a nearby ordinary one, and routes with no service are left out. Some routes have a timetable
+made for the day, in a PDF: those keep their ordinary times, with a warning and a link. If the guide can't be read,
+results only warn, quoting the holiday advisory. If the data ever includes holidays, the guide is ignored.
+The guide and advisories can disagree (December 26, 2026): results follow the guide and say so.
 
 **The other way's stop is around the corner.** Buses one way often use the next street, so when a stop has
 no bus, or few, from where the rider is, `routes_stopping_nearby` has those that stop within 600 m.
