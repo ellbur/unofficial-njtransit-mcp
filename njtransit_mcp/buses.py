@@ -1,0 +1,436 @@
+"""What the bus tools do."""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, time as dtime, timedelta
+
+from transit_core import when
+from transit_core.bus import TOWN, route_order
+from transit_core.cache import LiveDataError
+from transit_core.gtfs import AmbiguousStation, StationNotFound, meters
+from transit_core.places import walk_minutes
+from transit_core.names import normalize
+from transit_core.when import fmt_time, fmt_time_on
+
+from . import alerts, live
+from .feeds import FEEDS
+from .trains import outside_warning, station_error
+
+AHEAD_DAYS = 7
+MAX_STOP_BOARDS = 6  # live boards per answer: a corner or terminal is several stops
+NEARBY_METERS = 600  # how far to look for a stop near the one asked for
+ALERT_LIMIT = 5
+LATE_LOOKBACK = timedelta(minutes=45)
+
+
+def corner_dict(feed, corner) -> dict:
+    stops = []
+    for i in corner.stops:
+        row = feed.stops[i]
+        s = {"stop_id": row["stop_id"], "name": row["name"], "routes": feed.routes_label(row["routes"].split())}
+        if where := feed.where(i):
+            s["where"] = where
+        stops.append(s)
+    return {"name": corner.name, "stop_id": corner.stop_id, "routes": feed.routes_label(corner.routes), "stops_here": stops}
+
+
+def find_stop(query, route) -> dict:
+    try:
+        feed = FEEDS.get("bus")
+        r = feed.resolve_route(route)[0] if route else None
+    except (ValueError, RuntimeError) as e:
+        return {"error": str(e)}
+    found = feed.search_stops(query, r)
+    out = {"query": query, "stops": [corner_dict(feed, c) for c in found]}
+    if not found:
+        out["note"] = ("No bus stop matches. Add the town (\"Main St at Broad St, Paterson\"), or use find_place and "
+                       "stops_near.")
+    return out
+
+
+def route_alerts(routes: set[str], day: date) -> dict:
+    known, note = alerts.current()
+    # The holiday notice is in the warning on its days (day_warning), and noise on others.
+    about = alerts.about_day(known, day, "bus")
+    found = [a for a in alerts.for_routes(known, routes) if not alerts.another_day(a, day)
+             and not (about and about[1] and a is about[0])]
+    out = {}
+    if found:
+        out["service_alerts"] = [a.to_dict() for a in found[:ALERT_LIMIT]]
+        if len(found) > ALERT_LIMIT:
+            out["more_alerts"] = len(found) - ALERT_LIMIT
+    if note:
+        out["alerts_note"] = note
+    return out
+
+
+def _kind(day: date) -> str:
+    return {5: "Saturday", 6: "Sunday"}.get(day.weekday(), "weekday")
+
+
+def day_warning(feed, day: date) -> dict:
+    """The bus timetable data has no holidays: Christmas on a Friday is an ordinary Friday in
+    it. NJ Transit says what really runs in an advisory, so quote that, and name a day whose
+    times are the kind it describes."""
+    if warning := outside_warning(feed, day):
+        return warning
+    known, _ = alerts.current()
+    about = alerts.about_day(known, day, "bus")
+    if about is None or about[1] is None or feed.services_on(day) not in [feed.services_on(day + timedelta(weeks=k)) for k in (-2, -1, 1, 2)]:
+        return {}
+    a, said = about
+    text = alerts.details(a) or ""
+    ordinary = "an ordinary " + when.WEEKDAYS[day.weekday()].capitalize()
+    kinds = [k for k in ("Sunday", "Saturday", "weekday") if re.search(rf"\b{k}\b[^.,]*\bschedule", said)]
+    out = f"These times are for {ordinary}, but for {day.isoformat()} NJ Transit says: \"{said}\" (alert {a.id})."
+    if _kind(day) in kinds:
+        return {"warning": out + " Some trips may not run."}
+    examples = {}
+    for k in range(1, 15):
+        d = day + timedelta(days=k)
+        if _kind(d) in kinds and feed.covers(d) and not alerts.day_statement(text, d, "bus"):
+            examples.setdefault(_kind(d), d)
+    if examples:
+        out += (" Expect different times, and some routes not to run. For the kind of schedule it describes, ask "
+                "bus_schedule for " + " or ".join(f"{d.isoformat()} (a {k})" for k, d in examples.items())
+                + ", and call those times likely, not certain.")
+    return {"warning": out}
+
+
+def _find(feed, query: str, route: str | None):
+    """A stop on route; if there's no such stop on it, the error says which routes are there."""
+    try:
+        return feed.resolve_stop(query, route)
+    except StationNotFound as e:
+        if route:
+            try:
+                there = feed.resolve_stop(query)
+            except ValueError:
+                raise e from None
+            raise ValueError(f"Route {route} doesn't stop at {there.name}. Routes that do: "
+                             f"{feed.routes_label(there.routes)}.") from None
+        raise
+
+
+def _town(feed, query: str) -> str | None:
+    """The town a query names, unless it's what riders call a stop ("New York")."""
+    return None if normalize(query) in feed.ALIASES else feed.town_named(query)
+
+
+def bus_dict(feed, ti: int, p: int, depart: datetime, day: date | None) -> dict:
+    trip, stop = feed.trips[ti], feed.st_stop[p]
+    d = {"route": trip.sign, "toward": trip.toward, "depart": fmt_time_on(depart, day),
+         "board_stop_id": feed.stops[stop]["stop_id"], "board_stop": feed.stops[stop]["name"]}
+    if where := feed.where(stop):
+        d["board_stop_where"] = where
+    if trip.note:
+        d["fare_note"] = "exact fare only" if trip.note == "exact fare" else trip.note
+    return d
+
+
+def ride_dict(feed, r, origin, dest, day) -> dict:
+    d = bus_dict(feed, r.trip, r.board, r.depart, day)
+    d["board_at"] = origin.name
+    d["get_off_at"] = dest.name
+    last = feed.stops[feed.st_stop[r.alight]]
+    d["get_off_stop_id"], d["get_off_stop"] = last["stop_id"], last["name"]
+    if dest.stop_id.startswith(TOWN):  # its first stop there: say how far into town it goes
+        d["get_off_at"] = f"{last['name']}, {dest.name}"
+        end = max(q for q in range(r.alight, feed.trip_first[r.trip] + feed.trip_count[r.trip])
+                  if feed.stops[feed.st_stop[q]]["town"] == dest.name)
+        if end != r.alight:
+            row = feed.stops[feed.st_stop[end]]
+            d["last_stop_in_town"] = {"stop": row["name"], "stop_id": row["stop_id"], "arrive": fmt_time_on(
+                r.arrive + timedelta(seconds=feed.st_time[end] - feed.st_time[r.alight]), day)}
+    d["arrive"] = fmt_time_on(r.arrive, day)
+    d["duration_min"] = round((r.arrive - r.depart).total_seconds() / 60)
+    return {"summary": f"Route {d['route']} toward {d['toward']} leaves {origin.name} at {d['depart']}, arrives at "
+                       f"{d['get_off_at']} at {d['arrive']}.", **d}
+
+
+def _nearby(feed, origin, dest, ws, we, r, sign, day) -> list[dict]:
+    """For each route that goes near dest but not to it: its next trip and the closest stop."""
+    out = {}
+    for m, x in feed.rides_near(origin, dest, ws, we, NEARBY_METERS, r, sign):
+        t, row = feed.trips[x.trip], feed.stops[feed.st_stop[x.alight]]
+        e = out.setdefault((t.route, row["stop_id"]), {
+            "route": t.sign, "toward": t.toward, "get_off_at": row["name"], "get_off_stop_id": row["stop_id"],
+            "distance_m": round(m), "walk_min": walk_minutes(m), "next_depart": fmt_time_on(x.depart, day),
+            "arrive": fmt_time_on(x.arrive, day), "buses_in_window": 0})
+        e["buses_in_window"] += 1
+    return sorted(out.values(), key=lambda e: (-e["buses_in_window"], e["distance_m"]))[:6]
+
+
+def _days_ahead(start: datetime):
+    for k in range(AHEAD_DAYS + 1):
+        d = start.date() + timedelta(days=k)
+        midnight = datetime.combine(d, dtime(0, 0), when.TZ)
+        yield d, FEEDS.get("bus", d), max(start, midnight), midnight + timedelta(days=1)
+
+
+def _same_corner(feed, corner):
+    if corner.stop_id.startswith(TOWN):
+        return feed.town_corner(corner.name) if feed.town_named(corner.name) else None
+    i = feed.stop_index.get(corner.stop_id)
+    return feed.corners[feed.corner_of[i]] if i is not None else None
+
+
+def service_ahead(corner, routes: set[str], after: datetime, sign: str | None = None) -> list[dict]:
+    """Each of these routes' next bus from corner after `after`, by direction, and the days it
+    runs there in the next week."""
+    found: dict[tuple[str, str], dict] = {}
+    for d, f, ws, we in _days_ahead(after):
+        c = _same_corner(f, corner)
+        for dt, ti, p in f.departures(c, ws, we) if c else ():
+            t = f.trips[ti]
+            if t.route not in routes or (sign and t.sign != sign) or dt.date() != d:
+                continue
+            e = found.setdefault((t.route, t.direction), {"route": sign or t.route, "toward": t.toward, "next_bus": when.fmt_when(dt),
+                                                          "board_stop_id": f.stops[f.st_stop[p]]["stop_id"], "_days": set()})
+            if d > after.date():  # whole days only
+                e["_days"].add(d.weekday())
+    out = []
+    for _, e in sorted(found.items(), key=lambda kv: (route_order(kv[0][0]), kv[0][1])):
+        e["runs_here"] = when.days_label(e.pop("_days")) + ", judging by the next week"
+        out.append({"summary": f"Route {e['route']} toward {e['toward']}: next bus {e['next_bus']}; runs here {e['runs_here']}.", **e})
+    for r in sorted(routes - {k[0] for k in found}, key=route_order):
+        out.append({"summary": f"Route {sign or r}: no bus from this stop in the next {AHEAD_DAYS} days.", "route": sign or r, "next_bus": None})
+    return out
+
+
+def _next_ride(origin, dest, route, sign, after: datetime) -> dict | None:
+    for d, f, ws, we in _days_ahead(after):
+        o, t = _same_corner(f, origin), _same_corner(f, dest)
+        if o and t and (rides := f.rides(o, t, ws, we, route, sign)):
+            r = ride_dict(f, rides[0], o, t, None)
+            return {**r, "summary": f"{when.fmt_when(rides[0].depart)}: {r['summary']}", "date": rides[0].depart.date().isoformat()}
+    return None
+
+
+def _by_route(feed, deps, day) -> list[dict]:
+    groups: dict[tuple[str, str], list[datetime]] = {}
+    for dt, ti, _ in deps:
+        t = feed.trips[ti]
+        groups.setdefault((t.sign, t.toward), []).append(dt)
+    return [{"route": r, "toward": toward, "buses": len(ts), "first": fmt_time_on(ts[0], day), "last": fmt_time_on(ts[-1], day)}
+            for (r, toward), ts in sorted(groups.items(), key=lambda kv: (route_order(kv[0][0]), kv[0][1]))]
+
+
+def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_results) -> dict:
+    try:
+        day = when.parse_date(date_)
+        after, before = when.parse_clock(depart_after), when.parse_clock(depart_before)
+        feed = FEEDS.get("bus", day)
+        r, sign = feed.resolve_route(route) if route else (None, None)
+        origin = _find(feed, from_stop, r)
+        dest = prefer = None
+        if to_stop and to_stop.strip():
+            town = _town(feed, to_stop)
+            dest = feed.town_corner(town) if town else _find(feed, to_stop, r)
+            prefer = feed.stop_numbered(to_stop)
+    except AmbiguousStation as e:
+        out = station_error(e)
+        if town := _town(FEEDS.get("bus", day), e.query):
+            out["error"] = (f"{town} is a town with many stops. Name a corner or terminal in it, or use find_place and "
+                            "stops_near for one close to the rider.")
+            del out["candidates"]  # streets of that name in other towns
+        return out
+    except (ValueError, RuntimeError) as e:
+        return station_error(e)
+    if dest is origin:
+        return {"error": "Origin and destination are the same stop."}
+    ws, we = when.window(day, after, before)
+    max_results = max(1, min(max_results, 80))
+    result = {"from": origin.name, **({"to": dest.name} if dest else {"routes": feed.routes_label(origin.routes)}),
+              "date": day.isoformat(), "weekday": when.WEEKDAYS[day.weekday()].capitalize(),
+              "window": when.fmt_window(ws, we), **day_warning(feed, day)}
+    if r and r not in origin.routes:
+        result["note"] = f"Route {r} doesn't stop at {origin.name}."
+        return result
+    deps = feed.departures(origin, ws, we, r, sign)
+    if dest is None:
+        result["departures"] = []
+        for dt, ti, p in deps[:max_results]:
+            d = bus_dict(feed, ti, p, dt, day)
+            result["departures"].append({"summary": f"Route {d['route']} toward {d['toward']} leaves at {d['depart']}.", **d})
+        if len(deps) > max_results:
+            result["more_available"] = len(deps) - max_results
+        result["by_route"] = _by_route(feed, deps, day)
+        idle = ({r} if r else origin.routes) - {feed.trips[ti].route for _, ti, _ in deps}
+        if idle:
+            result["note"] = (f"No {sign or feed.routes_label(idle)} buses leave {origin.name} in this window in any direction; "
+                              "later_service has the next one and the days it runs.")
+            result["later_service"] = service_ahead(origin, idle, we, sign)
+        result |= route_alerts({r} if r else origin.routes, day)
+        if feed.stop_numbered(from_stop) is not None and len({feed.st_stop[p] for _, _, p in deps}) > 1:
+            result["stops_note"] = ("This is every stop at the corner or terminal, not just the numbered one: board_stop_id "
+                                    "says which each bus leaves from.")
+    else:
+        rides = feed.rides(origin, dest, ws, we, r, sign, prefer)
+        result["trips"] = [ride_dict(feed, x, origin, dest, day) for x in rides[:max_results]]
+        if len(rides) > max_results:
+            result["more_available"] = len(rides) - max_results
+        if len(rides) < 3 and not dest.stop_id.startswith(TOWN) and (near := _nearby(feed, origin, dest, ws, we, r, sign, day)):
+            result["routes_stopping_nearby"] = near
+        shared = {r} if r else origin.routes & dest.routes
+        if not rides and not (origin.routes & dest.routes):
+            result["note"] = "No bus goes directly between these stops" + (
+                ", but routes_stopping_nearby has some that stop a short walk away." if "routes_stopping_nearby" in result else
+                ". This tool doesn't plan changes: look for a corner or terminal both ends' routes serve, or a train.")
+            result["routes_at_origin"] = feed.routes_label(origin.routes)
+            result["routes_at_destination"] = feed.routes_label(dest.routes)
+        elif not rides:
+            nxt = _next_ride(origin, dest, r, sign, we)
+            result["note"] = (f"No {sign or r or ''} bus goes from {origin.name} to {dest.name} in this window.".replace("  ", " ")
+                              + ("" if nxt or not feed.covers(day) else f" None does in the next {AHEAD_DAYS} days: routes "
+                                 f"{feed.routes_label(shared)} serve both, but maybe only in the other direction.")
+                              + (" routes_stopping_nearby has buses that stop a short walk away."
+                                 if "routes_stopping_nearby" in result else ""))
+            if nxt:
+                result["next_trip"] = nxt
+        result |= route_alerts({feed.trips[x.trip].route for x in rides} or shared, day)
+    result["schedule_source"] = feed.summary()
+    return result
+
+
+def _live(feed, corner, deps) -> tuple[dict[int, live.LiveBus], list[tuple[str, live.LiveBus]], str | None, list[str]]:
+    """Match NJ Transit's live boards for the stops at corner to timetable departures.
+    Returns ({stop-time position: live bus}, [(stop id, bus)] not matched, error, messages)."""
+    order: list[int] = []
+    soon = when.now() + timedelta(minutes=75)
+    for dt, _, p in deps:
+        if dt <= soon and feed.st_stop[p] not in order:
+            order.append(feed.st_stop[p])
+    matched, extra, messages = {}, [], []
+    for s in order[:MAX_STOP_BOARDS]:
+        stop_id = feed.stops[s]["stop_id"]
+        try:
+            board, message = live.bus_board(stop_id)
+        except LiveDataError as e:
+            return matched, extra, str(e), messages
+        if message and message not in messages:
+            messages.append(message)
+        for b in board:
+            best = None
+            for dt, ti, p in deps:
+                if feed.st_stop[p] != s or p in matched or b.scheduled is None:
+                    continue
+                t = feed.trips[ti]
+                if b.sign.upper() not in (t.sign.upper(), t.route.upper()):
+                    continue
+                # NJ Transit's docs don't say if the scheduled time is this stop's or the
+                # start of the trip's, so take either.
+                began = dt - timedelta(seconds=feed.st_time[p] - feed.st_time[feed.trip_first[ti]])
+                off = min(abs(dt - b.scheduled), abs(began - b.scheduled))
+                if off <= timedelta(minutes=1) and (best is None or off < best[0]):
+                    best = (off, p)
+            if best:
+                matched[best[1]] = b
+            else:
+                extra.append((stop_id, b))
+    return matched, extra, None, messages
+
+
+def departures(stop, route, count) -> dict:
+    try:
+        feed = FEEDS.get("bus")
+        r, sign = feed.resolve_route(route) if route else (None, None)
+        corner = _find(feed, stop, r)
+    except (ValueError, RuntimeError) as e:
+        return station_error(e)
+    now, count = when.now(), max(1, min(count, 40))
+    result: dict = {"stop": corner.name, "routes": feed.routes_label(corner.routes), "as_of": fmt_time(now),
+                    **day_warning(feed, now.date())}
+    if r and r not in corner.routes:
+        return result | {"note": f"Route {r} doesn't stop at {corner.name}."}
+    deps = feed.departures(corner, now - LATE_LOOKBACK, now + timedelta(hours=6), r, sign)
+    matched, extra, error, messages = _live(feed, corner, deps) if deps else ({}, [], None, [])
+    rows = []
+    for dt, ti, p in deps:
+        b = matched.get(p)
+        expected = b.expected if b and b.expected else dt
+        if expected < now - timedelta(minutes=1):
+            continue
+        d = bus_dict(feed, ti, p, dt, now.date())
+        if b and b.expected:
+            minutes = round((expected - dt).total_seconds() / 60)
+            d["expected"] = fmt_time(expected)
+            d["status"] = "on time" if abs(minutes) <= 1 else f"{abs(minutes)} min {'late' if minutes > 0 else 'early'}"
+        else:
+            d["status"] = "scheduled"
+        if b:
+            d |= {k: v for k, v in (("gate", b.gate), ("crowding", b.crowding), ("vehicle", b.vehicle)) if v}
+        s = f"Route {d['route']} toward {d['toward']} leaves at {d['depart']}"
+        if "expected" in d:
+            s += f", expected {d['expected']} ({d['status']})"
+        if "gate" in d:
+            s += f", gate {d['gate']}"
+        rows.append((expected, {"summary": s + ".", **d}))
+    for stop_id, b in extra:
+        if b.expected and (not r or re.match(rf"{re.escape(r)}[A-Z]*$", b.sign)):
+            d = {"route": b.sign, "toward": b.toward, "expected": fmt_time(b.expected), "board_stop_id": stop_id,
+                 "status": "live; not matched to the timetable"}
+            d |= {k: v for k, v in (("gate", b.gate), ("crowding", b.crowding)) if v}
+            rows.append((b.expected, {"summary": f"Route {b.sign} toward {b.toward} expected at {d['expected']}.", **d}))
+    rows.sort(key=lambda x: x[0])
+    result["source"] = "live boards and timetable" if matched or extra else "published timetable"
+    number = feed.stop_numbered(stop)
+    mine = [x for x in rows if number is not None and x[1]["board_stop_id"] == feed.stops[number]["stop_id"]]
+    if mine and len(mine) < len(rows) and not feed.hub_of(feed.stops[number]):
+        # A number is one sign, but tools also use it for the whole corner: show the rest apart.
+        rest = [x for x in rows if x not in mine]
+        result["other_side_of_corner"] = [d for _, d in rest[:3]]
+        result["stops_note"] = (f"departures are from stop {feed.stops[number]['stop_id']} itself. other_side_of_corner has "
+                                "the next few from the corner's other stops, which mostly go other ways.")
+        rows = mine
+    result["departures"] = [d for _, d in rows[:count]]
+    if error:
+        result["live_note"] = error
+    if messages:
+        result["stop_messages"] = messages
+    routes = {r} if r else corner.routes
+    if not rows:
+        result["note"] = "No buses from this stop in the next six hours; later_service has the next ones."
+        result["later_service"] = service_ahead(corner, routes, now + timedelta(hours=6), sign)
+    else:
+        shown = {re.match(r"[A-Z]*\d+", d["route"]).group(0) for _, d in rows[:count] if re.match(r"[A-Z]*\d+", d["route"])}
+        routes = {x for x in routes if x in shown} or routes
+    return result | route_alerts(routes, now.date())
+
+
+def vehicles(route) -> dict:
+    try:
+        feed = FEEDS.get("bus")
+        r, sign = feed.resolve_route(route)
+    except (ValueError, RuntimeError) as e:
+        return {"error": str(e)}
+    spots = [(c.lat, c.lon) for c in feed.corners if r in c.routes]
+    lat, lon = ((min(x) + max(x)) / 2 for x in zip(*spots))
+    radius = max(meters(lat, lon, *s) for s in spots) + 1000
+    try:
+        found = live.bus_positions(lat, lon, radius)
+    except LiveDataError as e:
+        return {"route": r, "error": str(e), "note": "bus_schedule still has its timetable."}
+    out = []
+    for v in found:
+        if (v.get("VehicleRoute") or "").strip().upper() != r:
+            continue
+        head = (v.get("VehicleDestination") or "").strip()
+        if sign and not head.upper().startswith(sign + " "):
+            continue
+        try:
+            at = (float(v["VehicleLat"]), float(v["VehicleLong"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        near = min((c for c in feed.corners if r in c.routes), key=lambda c: meters(*at, c.lat, c.lon))
+        began = live.parse_time(v.get("VehicleScheduledDeparture"))
+        load = (v.get("VehiclePassengerLoad") or "").strip().upper()
+        d = {"vehicle": v.get("VehicleID"), "sign": head, "near": near.name, "lat": at[0], "lon": at[1]}
+        if began:
+            d["trip_started"] = fmt_time(began)
+        if load:
+            d["crowding"] = live.CROWDING.get(load, load.lower())
+        out.append(d)
+    return {"route": r, "as_of": fmt_time(when.now()), "vehicles": out,
+            **({} if out else {"note": "No buses on this route are reporting a position now."})}

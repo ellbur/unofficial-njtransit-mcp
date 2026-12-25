@@ -1,0 +1,187 @@
+"""Live data and alerts laid over the timetable, against a stand-in for NJ Transit's APIs."""
+
+from datetime import datetime, timedelta
+
+from conftest import NOW, board_item, clock, stop_row
+from njtransit_mcp import alerts, buses, live, server, trains
+from transit_core import when
+
+CANCELLED = ("NEC train #3833, the 8:10 AM departure from PSNY, scheduled to arrive into Trenton at 9:28 AM is cancelled "
+             "due to engineer availability.")
+
+
+def test_without_a_login():
+    r = trains.next_trains("NYP", "Trenton", 5)
+    assert "no NJ Transit developer login" in r["live_note"]
+    assert r["source"] == "published timetable"
+    # The 7:55 left five minutes ago; the 7:45 is past mentioning.
+    assert [(t["train"], t.get("likely_departed")) for t in r["trips"]] == [("3829", True), ("3833", None), ("3835", None)]
+
+
+def test_delay_track_and_expected_arrival(njt):
+    njt.boards["NY"] = [board_item("3833", "8:10", late=12, track="7", stops=[
+        stop_row("NY", "New York", "8:22", "8:10"), stop_row("TR", "Trenton", "9:37", "9:28")]), board_item("3835", "8:40")]
+    t = trains.next_trains("NYP", "Trenton", 2)["trips"]
+    t = {x["train"]: x for x in t}
+    assert t["3833"]["status"] == "12 min late" and t["3833"]["track"] == "7"
+    assert t["3833"]["expected_depart"] == "8:22 AM" and t["3833"]["expected_arrive"] == "9:37 AM"
+    assert t["3835"]["status"] == "on time" and "expected_depart" not in t["3835"]
+
+
+def test_late_train_missing_from_the_board_is_kept(njt):
+    njt.boards["NY"] = [board_item("3833", "8:10"), board_item("3835", "8:40")]
+    njt.stop_lists["3831"] = [stop_row("NY", "New York", "8:05", "7:45", status="Late")]
+    njt.stop_lists["3829"] = [stop_row("NY", "New York", "7:55", "7:55", departed=True)]
+    r = trains.next_trains("NYP", "Trenton", 5)
+    by = {t["train"]: t for t in r["trips"]}
+    assert by["3831"]["on_live_board"] is False and by["3831"]["expected_depart"] == "8:05 AM"
+    assert by["3829"]["likely_departed"]
+    assert "board_note" in r
+
+
+def test_cancelled_on_the_board(njt):
+    njt.boards["NY"] = [board_item("3833", "8:10", status="CANCELLED"), board_item("3835", "8:40")]
+    r = trains.next_trains("NYP", "Raritan", 3)
+    # The trip through the cancelled train is planned another way.
+    assert all("3833" not in [g["train"] for g in t["legs"]] for t in r["trips"] if "legs" in t)
+    r = trains.next_trains("NYP", "Trenton", 1)
+    assert [(t["train"], t.get("cancelled")) for t in r["trips"] if not t.get("likely_departed")] == [("3833", True), ("3835", None)]
+
+
+def test_cancelled_by_an_alert_without_a_login(advisories):
+    advisories("rail", [(CANCELLED, "Dec 28, 2026 06:30:00 AM", "x")])
+    r = trains.schedule("NYP", "Trenton", "today", "8am", None, None, 5)
+    assert [(t["train"], t.get("cancelled")) for t in r["trips"]] == [("3833", True), ("3835", None)]
+    assert "CANCELLED" in r["trips"][0]["summary"]
+    r = trains.next_trains("NYP", "Raritan", 3)
+    assert r["other_cancelled_trains"] and "3833" not in str(r["trips"])
+    # Tomorrow's 3833 isn't cancelled.
+    assert not trains.schedule("NYP", "Trenton", "tomorrow", "8am", None, None, 1)["trips"][0].get("cancelled")
+
+
+def test_connection_at_risk(njt):
+    njt.boards["NY"] = [board_item("3833", "8:10", late=15, stops=[stop_row("NP", "Newark Penn", "8:43", "8:28")])]
+    njt.boards["NP"] = [board_item("5123", "8:40", dest="Raritan", line="Raritan Valley")]
+    t = trains.next_trains("NYP", "Raritan", 1)["trips"][0]
+    assert t["changes"][0]["connection_at_risk"] and "may be missed" in t["summary"]
+
+
+def test_board_marks_amtrak_and_skips_empty_trains(njt):
+    njt.boards["NY"] = [board_item("A86", "8:12", dest="Boston", line="REGIONAL"), board_item("X100", "8:13"),
+                        board_item("3833", "8:10"), board_item("3999", "8:20", late=3)]
+    rows = trains.departures("NYP", 10, None, None)["departures"]
+    by = {r.get("train"): r for r in rows}
+    assert by["A86"]["operator"] == "Amtrak" and "X100" not in by
+    assert "Extra" in by["3999"]["summary"]
+    assert {r["line"] for r in trains.departures("Newark Penn", 10, "Raritan", None)["departures"]} == {"Raritan Valley Line"}
+    assert {r["train"] for r in trains.departures("NYP", 10, None, "Long Branch")["departures"]} == {"3235"}
+
+
+def test_train_status(njt, advisories):
+    njt.stop_lists["3831"] = [stop_row("NY", "New York", "7:47", "7:45", departed=True), stop_row("NP", "Newark Penn", "8:09", "8:03")]
+    njt.vehicles = [{"ID": "3831", "SEC_LATE": "360", "NEXT_STOP": "Newark Penn", "LAST_MODIFIED": clock("7:59"),
+                     "LATITUDE": "40.7", "LONGITUDE": "-74.1"}]
+    r = trains.train_status("train 3831")
+    assert r["status"] == "6 min late" and r["stops_source"] == "live" and r["stops"][0]["departed"]
+    assert "next runs" not in trains.train_status("9999")["note"]
+
+
+def test_login_is_saved_renewed_and_not_repeated(njt):
+    live.rail.call("getVehicleData")
+    live.rail.cache.clear()
+    live.rail.call("getVehicleData")
+    assert njt.count("getToken") == 1
+    assert live.rail.token_file.stat().st_mode & 0o777 == 0o600
+    njt.good_token = "t2"  # the old one is refused: log in again, once
+    live.rail.cache.clear()
+    live.rail.call("getVehicleData")
+    assert njt.count("getToken") == 2
+
+
+def test_refused_login_stops_before_the_daily_limit(njt):
+    njt.refuse_login = True
+    for _ in range(12):
+        r = trains.next_trains("NYP", "Trenton", 1)
+        assert "refus" in r["live_note"] and "secret" not in str(r) and "someone" not in str(r)
+    assert njt.count("getToken") == live.MAX_LOGINS_PER_DAY
+
+
+def bus_entry(route, header, text, sched, **k):
+    return {"public_route": route, "header": header, "departuretime": text, "lanegate": k.get("gate", ""), "passload": "LIGHT",
+            "vehicle_id": "5", "remarks": "", "sched_dep_time": f"12/28/2026 {sched}:00 AM"}
+
+
+def test_live_buses(njt):
+    njt.bus_boards["26229"] = [bus_entry("161", "PATERSON   ", "in 14 mins", "8:10", gate="311"),
+                               bus_entry("190", "PATERSON", "in 3 mins", "8:03")]
+    r = buses.departures("PABT", None, 10)
+    by = {d["route"]: d for d in reversed(r["departures"])}
+    assert by["161"]["status"] == "4 min late" and by["161"]["gate"] == "311" and by["161"]["crowding"] == "many seats"
+    assert by["165"]["status"] == "scheduled"
+    assert "not matched" in by["190"]["status"]
+
+
+def test_live_bus_matched_by_when_its_trip_began(njt):
+    njt.bus_boards["27340"] = [bus_entry("161P", "PATERSON", "in 55 mins", "9:10")]
+    live_now = [d for d in buses.departures("stop 27340", None, 5)["departures"]]
+    assert live_now[0]["status"] == "scheduled"  # the board only covers the next hour or so
+    njt.bus_boards["27340"] = []
+
+
+def test_bus_vehicles(njt):
+    njt.vehicles = [{"VehicleLat": "40.918", "VehicleLong": "-74.17", "VehicleID": "7", "VehicleRoute": "161",
+                     "VehicleDestination": "161 PATERSON", "VehiclePassengerLoad": "HEAVY",
+                     "VehicleScheduledDeparture": "12/28/2026 7:10:00 AM"},
+                    {"VehicleLat": "40.9", "VehicleLong": "-74.1", "VehicleRoute": "165"}]
+    r = buses.vehicles("161")
+    assert len(r["vehicles"]) == 1 and r["vehicles"][0]["near"].endswith("Paterson")
+
+
+def test_alerts_are_matched_and_deduplicated(advisories):
+    advisories("rail", [("Newark Broad Street Station: Elevator Out of Service", "Dec 20, 2026 01:00:00 PM", "x"),
+                        ("Raritan Valley Line: Trains Delayed", "Dec 11, 2026 01:00:00 PM", "x"),
+                        (CANCELLED, "Dec 26, 2026 06:30:00 AM", "x"),
+                        ("NJ TRANSIT Rail Service for the Holidays", "Dec 15, 2026 01:00:00 PM", "x")])
+    advisories("bus", [("Bus Detour for Route Nos. 161 &amp; 165", "Dec 23, 2026 02:52:57 PM", "BUS 161 - Dec 23")])
+    found, note = alerts.current()
+    assert note is None
+    assert not [a for a in found if a.train]  # two days old
+    assert [a.routes for a in found if a.mode == "bus"] == [{"161"}]
+    r = trains.schedule("Newark Penn", "Raritan", "monday", None, None, None, 1)
+    assert [a["headline"][:14] for a in r["service_alerts"]] == ["NJ TRANSIT Rai", "Raritan Valley"]
+    assert "special_service" not in r
+    assert server._service_alerts("161", None, None, None)["count"] == 1
+    assert server._service_alerts(None, "Newark Broad", None, None)["alerts"][0]["stations"] == ["Newark Broad Street"]
+
+
+def test_alerts_that_cannot_be_read(monkeypatch):
+    def down(url):
+        raise live.LiveDataError("down")
+
+    monkeypatch.setattr(alerts, "_get", down)
+    r = trains.next_trains("NYP", "Trenton", 1)
+    assert r["trips"] and "couldn't be read" in r["alerts_note"]
+
+
+def test_after_midnight(monkeypatch):
+    late = datetime(2026, 12, 29, 0, 30, tzinfo=when.TZ)
+    monkeypatch.setattr(when, "now", lambda: late)
+    r = trains.next_trains("NYP", "Trenton", 2)
+    assert "next_trip" in r and r["next_trip"]["when"].startswith("Tue Dec 29, 7:45")
+    assert NOW < late < NOW + timedelta(days=1)
+
+
+NOTICE = """<article><p>Holiday Service</p><p>Rail:</p><p>Thursday, December 31:</p><p>Early trains.</p>
+<p>After 6:30 PM, extra trains.</p><p>Bus:</p>
+<p>Wednesday, December 30 through Thursday, December 31 (New Year's Eve): Most bus routes will operate on a Sunday schedule.</p>
+<p>Friday, January 1: Most buses will operate on a Saturday schedule.</p></article>"""
+
+
+def test_holiday_the_bus_timetable_does_not_have(advisories):
+    advisories("all", [("NJ TRANSIT Holiday Service - Tuesday, December 29, 2026, to Friday, January 1, 2027", "Dec 15, 2026 01:00:00 PM", "x")])
+    advisories.pages["/node/100"] = NOTICE.encode()
+    r = buses.schedule("PABT", "stop 27328", "2026-12-30", None, None, None, 5)
+    assert "ordinary Wednesday" in r["warning"] and "Sunday schedule" in r["warning"] and "2027-01-03 (a Sunday)" in r["warning"]
+    assert "warning" not in buses.schedule("PABT", "stop 27328", "2026-12-29", None, None, None, 5)  # it says nothing of the 29th
+    r = trains.schedule("NYP", "Trenton", "2026-12-31", None, None, None, 1)
+    assert "Early trains. After 6:30 PM, extra trains." in r["special_service"] and "Sunday" not in r["special_service"]

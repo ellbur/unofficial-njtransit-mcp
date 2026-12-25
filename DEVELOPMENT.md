@@ -1,0 +1,112 @@
+# Development
+
+## Layout
+
+`transit_core/` knows nothing about NJ Transit. It's what any agency's server needs:
+
+| File | What it does |
+|---|---|
+| `gtfs.py` | Timetables of trains, held in memory, and trips on them with changes |
+| `bus.py` | Bus timetables, converted once per download into a compact form; stops grouped into corners and terminals |
+| `feeds.py` | Downloads timetables, keeps them on disk, notices new ones |
+| `cache.py` | Shares live answers between callers and limits requests |
+| `places.py`, `geocode.py` | Stops near a point, on a street or in an area; OpenStreetMap lookups |
+| `when.py`, `names.py` | Dates, times and names as riders write them |
+
+`njtransit_mcp/` says what NJ Transit's data means, and has the tools:
+
+| File | What it does |
+|---|---|
+| `feeds.py` | Where the timetables are, and rider names for lines, stations, stops and signs |
+| `alerts.py` | Advisories, and which ones matter to a trip |
+| `live.py` | The two live APIs and their login |
+| `trains.py`, `buses.py`, `place_tools.py` | What the tools do |
+| `server.py` | The tools' descriptions, which are what an agent reads |
+
+A server for several agencies can call each one's `register(server, prefix)`.
+
+## NJ Transit's data
+
+| Source | Login | Used for |
+|---|---|---|
+| [rail_data.zip, bus_data.zip](https://content.njtransit.com/public/developers-resources/rail_data.zip) (GTFS) | no | timetables; the rail one includes light rail |
+| RSS advisories on njtransit.com | no | alerts, including trains cancelled today |
+| RailData API (`raildata.njtransit.com`) | yes | station boards, stop times of a train, positions |
+| BUSDATA API (`pcsdata.njtransit.com`, BUSDV2) | yes | bus boards with gates and crowding, positions |
+
+There are also GTFS-realtime feeds, which need the same login and only cover trips already
+running. They aren't used: the boards say more.
+
+**The live APIs haven't been tried.** `live.py` follows NJ Transit's PDFs and is tested against a
+stand-in (`tests/conftest.py`). With a login, check first:
+
+- Which board has Secaucus's trains (`SE` and `TS` are both asked).
+- Whether `sched_dep_time` on a bus board is the time at that stop or when the trip began
+  (either is matched).
+- What `STATUS` says for a cancelled train (anything with "cancel" is taken as that).
+- Whether a stop number works for Port Authority, or it needs `PABT`.
+
+**Limits.** 10 rail logins a day (a token lasts 24 hours, and is kept in the data directory), 40,000
+rail requests a day, 100,000 in all. Run one instance, so the cache and limits are shared.
+
+**Terms.** Serve riders from this server and not NJ Transit's; don't imply that NJ Transit runs or
+endorses this; say that data may not be real time.
+
+## Quirks it handles
+
+**Names are in capitals and shorthand.** "30TH ST. PHL.", "MSU", "13B BELLEVILLE BIG TREE GARAGE
+VIA BROAD ST STA-Exac". `feeds.py` turns them into names riders use.
+
+**Numbers change with each timetable.** `stop_id`, `route_id` and `trip_id` are renumbered.
+`stop_code` isn't, and it's the number on a bus stop's sign, so tools use that. A train's number
+is its `block_id`.
+
+**Many trips need a change.** So trips with a change are listed beside direct ones, unless a direct
+one does about as well. The search finds the soonest arrival, prefers fewer changes when the
+difference is under 10 minutes, then leaves as late as it can.
+
+**Two Newarks, two Penn Stations.** Those names return candidates instead of a guess.
+
+**Cancelled trains.** NJ Transit posts them as alerts ("NJCL train #7253 ... is cancelled"), so they're
+known without a login. Trips are planned around them, and the cancelled train is still listed.
+
+**Boards drop trains.** A train that's due but not on its station's board is looked up by number, and
+kept, marked `on_live_board: false`, if it hasn't left.
+
+**Bus stops have no town.** Corners like Main St at Broad St are all over New Jersey, so each stop gets
+its town from Census outlines (`towns.json`, made by `tools/make_towns.py`).
+
+**The bus timetable has no holidays.** In the data, Christmas on a Friday is an ordinary Friday (the rail
+data is right). NJ Transit says what runs in an advisory, so on those days results quote its line for that
+day as a `warning`, and name a date with the kind of schedule it describes (`day_warning`, `day_statement`).
+The times themselves aren't changed, since the advisory says "most routes".
+
+**The other way's stop is around the corner.** Buses one way often use the next street, so when a stop has
+no bus, or few, from where the rider is, `routes_stopping_nearby` has those that stop within 600 m.
+
+**A stop number is one sign and also a corner.** Tools give a corner's lowest number as its id. So
+`bus_departures` with a number lists that sign's buses, and the corner's others apart.
+
+**Terminals are many stops.** The lanes and gates of Newark Penn Station, the Walter Rand
+Transportation Center and others are grouped (`BusFeed.HUBS`).
+
+## Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `NJTRANSIT_USERNAME`, `NJTRANSIT_PASSWORD` | | developer login |
+| `NJTRANSIT_CREDENTIALS` | `~/.config/njtransit-mcp/credentials.env` | a file with those two |
+| `NJTRANSIT_DATA_DIR` | `~/.cache/njtransit-mcp` | timetables and tokens |
+| `NJTRANSIT_GTFS_MAX_AGE_HOURS` | 24 | how often to look for new timetables |
+| `NJTRANSIT_GEOCODER_URL` | OpenStreetMap's Nominatim | another Nominatim server |
+| `MCP_TRANSPORT`, `HOST`, `PORT` | `stdio`, `0.0.0.0`, 8000 | |
+
+`njtransit-mcp --refresh-feeds` downloads new timetables and exits.
+
+## Tests
+
+```bash
+uv run --extra dev pytest
+```
+
+They use a made-up timetable and need no network or login.

@@ -1,0 +1,671 @@
+"""What the train and light rail tools do.
+
+The timetable says which trips to list; live data and alerts are laid over them by train
+number. So a train missing from a live board is still listed, with what's known about it,
+and everything still works, less exactly, with no live data at all.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, time as dtime, timedelta
+
+from transit_core import when
+from transit_core.cache import LiveDataError
+from transit_core.gtfs import AmbiguousStation, Journey, Leg, Station, StationNotFound, meters
+from transit_core.when import fmt_time, fmt_time_on
+
+from . import alerts, live
+from .feeds import FEEDS, LINES, resolve_lines
+
+RECENT_MIN = 10  # next_trains also lists direct trains that left this recently
+LATE_LOOKBACK = timedelta(minutes=60)  # a train due this long ago may still be coming
+GRACE = timedelta(minutes=2)  # one expected longer ago than this has gone
+MAX_CHECKS = 4  # single-train lookups per answer
+MAX_BOARDS = 4  # stations' live boards per answer
+ALERT_LIMIT = 8  # alerts attached to a trip
+
+
+def station_error(e: Exception) -> dict:
+    if isinstance(e, AmbiguousStation):
+        out = {"error": str(e), "candidates": e.candidates}
+        rail = FEEDS.get("rail")
+        stations = [s for s in rail.stations.values() if s.name in e.candidates]
+        if idle := [s.name for s in stations if not serves(rail, s, when.now().date())]:
+            out["no_trains_there_today"] = idle
+        return out
+    if isinstance(e, StationNotFound):
+        return {"error": str(e), "suggestions": e.suggestions}
+    return {"error": str(e)}
+
+
+def serves(feed, station: Station, day: date) -> bool:
+    on = feed.services_on(day)
+    return any(t.service_id in on for t, _ in feed.at_station[station.stop_id])
+
+
+def _resolve(feed, name: str) -> Station:
+    try:
+        return feed.resolve(name)
+    except StationNotFound as e:
+        try:
+            lines = resolve_lines(name)
+        except ValueError:
+            raise e from None
+        on = sorted(s.name for s in feed.stations.values() if s.lines & set(lines))
+        raise ValueError(f"'{name}' is a line, not a station. Its stations: {', '.join(on)}.") from None
+
+
+def outside_warning(feed, day: date) -> dict:
+    if day < when.now().date():
+        return {"warning": f"{day.isoformat()} is in the past."}
+    if feed.covers(day):
+        return {}
+    start, end = feed.feed_range()
+    return {"warning": f"{day.isoformat()} is outside the published timetable ({start} to {end}), so results may be "
+                       "empty or wrong."}
+
+
+# ---------------------------------------------------------------------------
+# One train, or a trip with changes, as the tools show it
+# ---------------------------------------------------------------------------
+
+
+def _late(minutes: int | None) -> timedelta:
+    return timedelta(minutes=minutes or 0)
+
+
+class Overlay:
+    """What live boards and alerts say about trains in the timetable."""
+
+    def __init__(self, feed, use_live: bool = True):
+        self.feed = feed
+        self.error: str | None = None
+        self.messages: list[str] = []
+        self.boards: dict[str, dict[str, live.LiveTrain]] = {}
+        self.checks = 0
+        self.alerts, self.alerts_note = alerts.current()
+        self.train_alerts = alerts.by_train(self.alerts)
+        self.use_live = use_live
+
+    def board(self, station: str) -> dict[str, live.LiveTrain] | None:
+        """A station's live board by train number; None if there isn't one."""
+        if not self.use_live or not any(LINES[x].mode == "rail" for x in self.feed.stations[station].lines):
+            return None
+        if station not in self.boards:
+            if self.error or len(self.boards) >= MAX_BOARDS:
+                return None
+            try:
+                trains, messages = live.board(self.feed.stations[station].name)
+            except LiveDataError as e:
+                self.error = str(e)
+                return None
+            self.boards[station] = {t.train: t for t in trains}
+            self.messages += [m for m in messages if m not in self.messages]
+        return self.boards[station]
+
+    def is_today(self, leg: Leg) -> bool:
+        return abs(leg.depart - when.now()) < timedelta(hours=5)
+
+    def alert(self, leg: Leg) -> alerts.Alert | None:
+        a = self.train_alerts.get(leg.trip.train) if leg.trip.train else None
+        return a if a and a.posted and abs(leg.depart - a.posted) < timedelta(hours=alerts.TRAIN_ALERT_HOURS) else None
+
+    def look_up(self, train: str) -> list[live.LiveStop]:
+        if self.error or self.checks >= MAX_CHECKS:
+            return []
+        self.checks += 1
+        try:
+            return live.train_stops(train)
+        except LiveDataError:
+            return []
+
+    def leg(self, leg: Leg) -> dict:
+        """Live fields for a train at its rider's stations: status, track, expected_depart,
+        expected_arrive, cancelled, on_live_board; and _expected and _expected_arrive, datetimes, for sorting."""
+        d: dict = {"_expected": leg.depart, "_expected_arrive": leg.arrive}
+        a = self.alert(leg)
+        if a:
+            d["alert"] = a.headline
+            if a.train_status != "see alert":
+                d["status"] = a.train_status + " (NJ Transit alert)"
+            if a.train_status == "cancelled":
+                d["cancelled"] = True
+                return d
+        if not leg.trip.train or not self.is_today(leg):
+            return d
+        st = leg.trip.times
+        board = self.board(st[leg.i].station)
+        if board is None:
+            return d
+        here = live.station_codes(self.feed.stations[st[leg.i].station].name)
+        there = live.station_codes(self.feed.stations[st[leg.j].station].name)
+        t = board.get(leg.trip.train)
+        if t is not None:
+            stops, late = t.stops, t.late
+            if t.cancelled:
+                return d | {"status": "cancelled", "cancelled": True}
+            if t.track:
+                d["track"] = t.track
+            if t.message:
+                d["message"] = t.message
+            if t.status:
+                d["board_status"] = t.status  # "BOARDING", "in 8 Min"
+        else:
+            # NJ Transit's board leaves out trains that have gone, trains past the first 19,
+            # and sometimes a late train that hasn't come. Ask about the train itself.
+            last = max((x.scheduled for x in board.values() if x.scheduled), default=None)
+            if last is None or leg.depart > last:
+                return d
+            stops, late = self.look_up(leg.trip.train), None
+            mine = next((s for s in stops if s.code in here), None)
+            if mine is None:
+                if leg.depart > when.now():
+                    d.setdefault("status", "scheduled, but not on the live board; check before relying on it")
+                return d
+            if "cancel" in mine.status.lower():
+                return d | {"status": "cancelled", "cancelled": True}
+            if mine.departed:
+                return d | {"_departed": True}
+            d["on_live_board"] = False
+            if mine.arrive:
+                late = max(0, round((mine.arrive - leg.depart).total_seconds() / 60))
+        if late is not None:
+            d["_expected"], d["_expected_arrive"] = leg.depart + _late(late), leg.arrive + _late(late)
+        end = next((s for s in stops if s.code in there), None)
+        if end and end.arrive and abs(end.arrive - leg.arrive) < timedelta(hours=5):
+            d["_expected_arrive"] = end.arrive
+        d["status"] = live.late_text(late) or d.get("status") or "running"
+        if d["_expected"] - leg.depart >= timedelta(minutes=1):
+            d["expected_depart"] = fmt_time(d["_expected"])
+        if abs(d["_expected_arrive"] - leg.arrive) >= timedelta(minutes=1):
+            d["expected_arrive"] = fmt_time(d["_expected_arrive"])
+        return d
+
+    def result(self) -> dict:
+        out: dict = {}
+        if self.error:
+            out["live_note"] = self.error
+        if self.messages:
+            out["station_messages"] = self.messages[:8]
+        if self.alerts_note:
+            out["alerts_note"] = self.alerts_note
+        return out
+
+
+def name_train(leg_or_trip) -> str:
+    trip = getattr(leg_or_trip, "trip", leg_or_trip)
+    label = LINES[trip.line].name
+    return f"{label} train {trip.train}" if trip.train else label
+
+
+def leg_dict(feed, leg: Leg, day: date | None, extra: dict | None = None) -> dict:
+    t = leg.trip
+    d = {}
+    if t.train:
+        d["train"] = t.train
+    d |= {
+        "line": LINES[t.line].name,
+        "final_stop": t.toward,
+        "board_at": feed.stations[t.times[leg.i].station].name,
+        "depart": fmt_time_on(leg.depart, day),
+        "get_off_at": feed.stations[t.times[leg.j].station].name,
+        "arrive": fmt_time_on(leg.arrive, day),
+        "duration_min": round((leg.arrive - leg.depart).total_seconds() / 60),
+    }
+    d |= {k: v for k, v in (extra or {}).items() if k[0] != "_"}
+    return d
+
+
+def _status_text(d: dict) -> str:
+    if d.get("cancelled"):
+        return " CANCELLED."
+    parts = []
+    if d.get("status") and not d["status"].startswith("scheduled"):
+        parts.append(d["status"])
+    if d.get("expected_depart"):
+        parts.append(f"expected to leave at {d['expected_depart']}")
+    if d.get("expected_arrive"):
+        parts.append(f"expected to arrive at {d['expected_arrive']}")
+    if d.get("track"):
+        parts.append(f"track {d['track']}")
+    return f" Live: {', '.join(parts)}." if parts else ""
+
+
+def journey_dict(feed, j: Journey, day: date | None, extras: list[dict] | None = None) -> dict:
+    extras = extras or [{} for _ in j.legs]
+    legs = [leg_dict(feed, g, day, x) for g, x in zip(j.legs, extras)]
+    if len(legs) > 1:
+        for d in legs:
+            del d["duration_min"]
+    if len(legs) == 1:
+        d = legs[0]
+        s = (f"{name_train(j.legs[0])} (final stop {d['final_stop']}) leaves {d['board_at']} at {d['depart']}, "
+             f"arrives at {d['get_off_at']} at {d['arrive']}.")
+        return {"summary": s + _status_text(d), **d}
+    s = ""
+    changes = []
+    for n, (g, d) in enumerate(zip(j.legs, legs)):
+        what = f"{name_train(g)} (final stop {d['final_stop']})"
+        if n == 0:
+            s = f"Leave {d['board_at']} at {d['depart']} on {what}"
+        else:
+            before = legs[n - 1]
+            wait = round((g.depart - j.legs[n - 1].arrive).total_seconds() / 60)
+            at = before["get_off_at"]
+            change = {"at": at, "wait_min": wait}
+            tight = wait < feed.comfortable_minutes(j.legs[n - 1].trip.times[j.legs[n - 1].j].station) and d["board_at"] == at
+            s += f", get off at {at} at {before['arrive']}"
+            if d["board_at"] != at:
+                change["walk_to"] = d["board_at"]
+                s += f", walk to {d['board_at']}"
+            s += f", take the {d['depart']} {what} ({wait} min to change)"
+            if tight:
+                change["tight"] = True
+                station = feed.stations[g.trip.times[g.i].station]
+                end = j.legs[-1].trip.times[j.legs[-1].j].station
+                later = feed.journeys(station, feed.stations[end], g.depart + timedelta(minutes=1),
+                                      g.depart + timedelta(hours=5), 1)
+                if later:
+                    change["if_missed"] = (f"the next leaves {at} at {fmt_time_on(later[0].depart, day)}, "
+                                           f"arriving {fmt_time_on(later[0].arrive, day)}")
+            x, y = extras[n - 1], extras[n]
+            if x and y and not (x.get("cancelled") or y.get("cancelled")):
+                if y.get("_expected", g.depart) - x.get("_expected_arrive", j.legs[n - 1].arrive) < timedelta(minutes=2):
+                    change["connection_at_risk"] = True
+            changes.append(change)
+    out = {
+        "summary": f"{s}, arrive at {legs[-1]['get_off_at']} at {legs[-1]['arrive']}.",
+        "depart": legs[0]["depart"], "arrive": legs[-1]["arrive"],
+        "duration_min": round((j.arrive - j.depart).total_seconds() / 60),
+        "changes": changes, "legs": legs,
+    }
+    for d in legs:
+        if text := _status_text(d):
+            out["summary"] += f" {d['line']} {d.get('train', '')}:".replace(" :", ":") + text.replace(" Live:", "")
+    if any(d.get("cancelled") for d in legs):
+        out["cancelled"] = True
+    if any(c.get("connection_at_risk") for c in changes):
+        out["summary"] += " With the current delay, that change may be missed."
+    elif tight_ones := [c for c in changes if c.get("tight")]:
+        c = tight_ones[0]
+        out["summary"] += f" The change at {c['at']} is tight" + (f": if it's missed, {c['if_missed']}." if "if_missed" in c else ".")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Alerts for a trip
+# ---------------------------------------------------------------------------
+
+
+def trip_alerts(feed, legs: list[Leg], stations: list[Station], known: list[alerts.Alert], day: date) -> dict:
+    lines = {g.trip.line for g in legs} or (set.intersection(*(s.lines for s in stations)) or
+                                            set.union(*(s.lines for s in stations)))
+    names = {s.name for s in stations} | {feed.stations[g.trip.times[i].station].name for g in legs for i in (g.i, g.j)}
+    # Alerts about one train are on the train itself.
+    found = alerts.for_trip(known, lines, names)
+    if not found:
+        return {}
+    out = {"service_alerts": [a.to_dict() for a in found[:ALERT_LIMIT]]}
+    if len(found) > ALERT_LIMIT:
+        out["more_alerts"] = len(found) - ALERT_LIMIT
+    if about := alerts.about_day(found, day):
+        a, said = about
+        rail = any(LINES[x].mode == "rail" for x in lines)
+        out["special_service"] = f"NJ Transit has special service on {day.isoformat()}" + (
+            f': "{said}" (trains; from alert {a.id})' if said and rail else
+            f": get service_alerts(alert_id='{a.id}') before relying on these times.")
+    return out
+
+
+# Where riders usually use another railroad, which this server has no times for.
+_PATH = {"Exchange Place", "Newport", "Hoboken Terminal", "Harborside", "Essex Street (Hudson-Bergen Light Rail)"}
+
+
+def tip(origin: Station, dest: Station) -> dict:
+    ends = {origin.name, dest.name}
+    if "Philadelphia 30th Street" in ends and not any("ATLC" in s.lines and s.name not in
+                                                      ("Philadelphia 30th Street", "Pennsauken Transit Center") for s in (origin, dest)):
+        return {"tip": "NJ Transit's own way to Philadelphia is roundabout except along the Atlantic City Line. Riders "
+                       "usually take the Northeast Corridor to Trenton and SEPTA's Trenton Line from there (separate "
+                       "ticket), or Amtrak. This server has neither's times."}
+    if ends & _PATH and ends & {"Newark Penn Station", "Newark Liberty International Airport", "New York Penn Station"}:
+        return {"tip": "PATH trains (separate fare) are often quicker between Jersey City or Hoboken and Newark Penn "
+                       "Station or Manhattan. This server doesn't have their times."}
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# The tools
+# ---------------------------------------------------------------------------
+
+
+def find_station(query: str) -> dict:
+    feed = FEEDS.get("rail")
+    found = [{"name": s.name, "stop_id": s.stop_id, "lines": sorted(LINES[x].name for x in s.lines)}
+             for s in feed.search(query)]
+    try:
+        best = feed.resolve(query)
+        found.sort(key=lambda d: d["stop_id"] != best.stop_id)
+    except ValueError:
+        pass
+    if not found:
+        try:
+            _resolve(feed, query)
+        except ValueError as e:
+            return {"query": query, "stations": [], "note": str(e)}
+    return {"query": query, "stations": found}
+
+
+def _line_filter(line: str | None) -> set[str] | None:
+    return set(resolve_lines(line)) if line and line.strip() else None
+
+
+def schedule(from_station, to_station, date_, depart_after, depart_before, arrive_by, max_results) -> dict:
+    try:
+        day = when.parse_date(date_)
+        after, before, by = (when.parse_clock(x) for x in (depart_after, depart_before, arrive_by))
+        feed = FEEDS.get("rail", day)
+        origin, dest = _resolve(feed, from_station), _resolve(feed, to_station)
+    except (ValueError, RuntimeError) as e:
+        return station_error(e)
+    if origin.stop_id == dest.stop_id:
+        return {"error": "Origin and destination are the same station."}
+    ws, we = when.window(day, after, before)
+    deadline = None
+    if by:
+        deadline = datetime.combine(day, by, when.TZ)
+        if after and deadline < ws:  # out in the evening, back after midnight
+            deadline += timedelta(days=1)
+        ws = ws if after else max(ws, deadline - timedelta(hours=5))
+        we = min(we, deadline)
+    result: dict = {
+        "from": origin.name, "to": dest.name, "date": day.isoformat(),
+        "weekday": when.WEEKDAYS[day.weekday()].capitalize(), "window": when.fmt_window(ws, we),
+        **({"arrive_by": when.fmt_when(deadline)} if deadline else {}), **outside_warning(feed, day),
+    }
+    max_results = max(1, min(max_results, 60))
+    over = Overlay(feed, use_live=False)
+    found = plan(feed, over, origin, dest, ws, we, 200 if deadline else max_results + 1)
+    if deadline:
+        found = [j for j in found if j.arrive <= deadline]
+        kept = found[-min(max_results, 8):]  # the ones arriving closest to the deadline
+        if len(found) > len(kept):
+            result["earlier_available"] = len(found) - len(kept)
+    else:
+        kept = found[:max_results]
+        if len(found) > max_results:
+            result["more_available"] = True
+    result["trips"] = [journey_dict(feed, j, day, [over.leg(g) for g in j.legs]) for j in kept]
+    if not kept:
+        result |= _nothing(feed, origin, dest, ws, we, day, max_results)
+    result |= cancelled_here(feed, over, origin, dest, ws, we, result["trips"])
+    result |= trip_alerts(feed, [g for j in kept for g in j.legs], [origin, dest], over.alerts, day) | over.result() | tip(origin, dest)
+    result["schedule_source"] = feed.summary()
+    return result
+
+
+def plan(feed, over: Overlay, origin, dest, start, end, limit, cancelled: frozenset[str] = frozenset()) -> list[Journey]:
+    """Trips avoiding cancelled trains, plus the direct trains that are cancelled, so a rider
+    who knows of one learns it isn't coming."""
+    now = when.now()
+    if start < now + timedelta(hours=alerts.TRAIN_ALERT_HOURS):  # cancellations are for today only
+        cancelled |= alerts.cancelled(over.alerts)
+    if not cancelled:
+        return feed.journeys(origin, dest, start, end, limit)
+    found = feed.journeys(origin, dest, start, end, limit, cancelled)
+    until = found[-1].depart if len(found) >= limit else end
+    missing = [j for j in feed.direct(origin, dest, start, until) if j.legs[0].trip.train in cancelled]
+    today = [j for j in missing if over.leg(j.legs[0]).get("cancelled")]
+    if len(today) < len(missing):  # the same train another day isn't cancelled
+        found += [j for j in missing if j not in today]
+    return sorted(found + today, key=lambda j: (j.depart, j.arrive))
+
+
+def cancelled_here(feed, over: Overlay, origin, dest, start, end, trips: list[dict]) -> dict:
+    """Alerts about cancelled trains leaving origin that aren't in trips. A trip with a change
+    that needed one is planned another way, and a rider expecting it should know why."""
+    listed = {g.get("train") for t in trips for g in [t, *t.get("legs", [])]}
+    useful = {dest.name} | {c["at"] for t in trips for c in t.get("changes", [])[:1]}
+    out = []
+    for g in feed.departures(origin, start, min(end, start + timedelta(hours=6))):
+        if not g.trip.train or g.trip.train in listed or g.trip.train not in alerts.cancelled(over.alerts):
+            continue
+        if not useful & {feed.stations[s.station].name for s in g.trip.times[g.i + 1:]}:
+            continue
+        x = over.leg(g)
+        if x.get("cancelled") and x.get("alert"):
+            out.append(x["alert"])
+    return {"other_cancelled_trains": out} if out else {}
+
+
+def _nothing(feed, origin, dest, ws, we, day, limit) -> dict:
+    """Why there are no trips: the next one there is, and the closest station trains reach."""
+    out: dict = {"note": "No trains make this trip in this window."}
+    for s in (origin, dest):
+        if s.lines == {"MRL"}:
+            out["note"] = (f"The timetable has no trains to {s.name} then, but that doesn't mean there are none: trains for "
+                           "games and concerts often aren't in it. See service_alerts(line='Meadowlands'). They run "
+                           "from Secaucus Junction, sometimes Hoboken, so plan the rest of the trip to there.")
+            return out
+        if feed.covers(day) and not serves(feed, s, day):
+            out["note"] = f"No trains stop at {s.name} on {day:%A}, {day.isoformat()}."
+            out["nearby_stations"] = [
+                x.name for m, x in sorted(((meters(s.lat, s.lon, x.lat, x.lon), x) for x in feed.stations.values()
+                                           if x is not s), key=lambda t: t[0])
+                if m < 5000 and serves(feed, x, day)][:3]
+    for k in range(8):
+        d = day + timedelta(days=k)
+        f = FEEDS.get("rail", d)
+        start = we if k == 0 else datetime.combine(d, dtime(3, 30), when.TZ)
+        end = datetime.combine(d + timedelta(days=1), dtime(3, 30), when.TZ)
+        if start < end and (js := f.journeys(origin, dest, start, end, 8)):
+            # Skip one that waits hours for the morning's first train.
+            quickest = min(j.arrive - j.depart for j in js)
+            j = next(j for j in js if j.arrive - j.depart <= quickest * 1.5 + timedelta(minutes=20))
+            out["next_trip"] = {"date": j.depart.date().isoformat(), "when": when.fmt_when(j.depart),
+                                **journey_dict(f, j, j.depart.date())}
+            break
+    else:
+        if feed.covers(day):
+            out["note"] += " None do in the next week either."
+    for stop in reversed(feed.stops_between(origin, dest)):
+        if js := feed.direct(origin, stop, ws, we):
+            out["partial_service"] = {"trains_reach": stop.name,
+                                      "trips": [journey_dict(feed, j, day) for j in js[:limit]]}
+            out["note"] += (f" Trains do run as far as {stop.name}, the closest station on the way (see "
+                            "partial_service). service_alerts may say how to go on from there.")
+            break
+    return out
+
+
+def next_trains(from_station, to_station, count) -> dict:
+    try:
+        feed = FEEDS.get("rail")
+        origin, dest = _resolve(feed, from_station), _resolve(feed, to_station)
+    except (ValueError, RuntimeError) as e:
+        return station_error(e)
+    if origin.stop_id == dest.stop_id:
+        return {"error": "Origin and destination are the same station."}
+    now, count = when.now(), max(1, min(count, 20))
+    end = datetime.combine(now.date() + timedelta(days=1 if now.hour >= 3 else 0), dtime(3, 30), when.TZ)
+    over = Overlay(feed)
+    # From a while back: a train that was due 20 minutes ago may be running 25 late. Without
+    # live data there's no telling, so those are listed as likely gone.
+    earlier = feed.direct(origin, dest, now - LATE_LOOKBACK, now - timedelta(seconds=1))
+    ahead = plan(feed, over, origin, dest, now, end, count + 3)
+    cancelled = frozenset(g.trip.train for j in ahead for g in j.legs if over.leg(g).get("cancelled"))
+    if cancelled - alerts.cancelled(over.alerts):  # the live board knows of more: plan around them
+        ahead = plan(feed, over, origin, dest, now, end, count + 3, cancelled)
+    gone, coming = [], []
+    for j in earlier + ahead:
+        x = [over.leg(g) for g in j.legs]
+        first = x[0]
+        if first.get("_departed") or first["_expected"] < now - (GRACE if "status" in first else timedelta(0)):
+            if j.depart >= now - timedelta(minutes=RECENT_MIN) and not first.get("cancelled"):
+                gone.append((j, x))
+        elif not (first.get("cancelled") and j.depart < now):
+            coming.append((first["_expected"], j, x))
+    coming.sort(key=lambda t: t[0])
+    listed = []
+    for _, j, x in coming:
+        listed.append((j, x))
+        if sum(1 for _, y in listed if not any(e.get("cancelled") for e in y)) >= count:
+            break
+    trips = []
+    for j, x in gone[-2:]:
+        d = journey_dict(feed, j, now.date(), x)
+        d["likely_departed"] = True
+        d["summary"] = "Has likely left: " + d["summary"]
+        trips.append(d)
+    trips += [journey_dict(feed, j, now.date(), x) for j, x in listed]
+    trips += _extra_trains(feed, over, origin, dest, now, trips)
+    result = {"from": origin.name, "to": dest.name, "as_of": fmt_time(now),
+              "source": "live boards and timetable" if over.boards else "published timetable", "trips": trips,
+              **outside_warning(feed, now.date())}
+    if any(t.get("on_live_board") is False for t in trips):
+        result["board_note"] = ("Trains marked on_live_board: false are missing from the live board, but haven't left "
+                                f"{origin.name} yet according to NJ Transit's data on the train itself.")
+    if not listed:
+        result |= _nothing(feed, origin, dest, now, end, now.date(), count)
+    result |= cancelled_here(feed, over, origin, dest, now, end, trips)
+    result |= trip_alerts(feed, [g for j, _ in listed + gone[-2:] for g in j.legs], [origin, dest], over.alerts, now.date())
+    result |= tip(origin, dest)
+    return result | over.result()
+
+
+def _extra_trains(feed, over: Overlay, origin, dest, now, listed: list[dict]) -> list[dict]:
+    """NJ Transit trains on the live board that go to dest but aren't in the timetable."""
+    have = {t.get("train") for t in listed} | {g.get("train") for t in listed for g in t.get("legs", [])}
+    there = live.station_codes(dest.name)
+    out = []
+    for t in (over.boards.get(origin.stop_id) or {}).values():
+        if t.train in have or t.operator or t.cancelled or feed.train(t.train, now.date()):
+            continue
+        end = t.stop(there)
+        if end and t.scheduled:
+            out.append({
+                "summary": f"Extra train {t.train} to {t.destination} leaves {origin.name} at {fmt_time(t.scheduled)}"
+                           + (f" ({live.late_text(t.late)})" if t.late is not None else "") + ", not in the timetable.",
+                "train": t.train, "line": t.line, "final_stop": t.destination, "board_at": origin.name,
+                "depart": fmt_time(t.scheduled), "get_off_at": dest.name,
+                **({"expected_arrive": fmt_time(end.arrive)} if end.arrive else {}),
+                **({"track": t.track} if t.track else {}), "status": live.late_text(t.late) or t.status,
+                "not_in_timetable": True,
+            })
+    return out
+
+
+def departures(station, count, line, toward) -> dict:
+    try:
+        feed = FEEDS.get("rail")
+        st = _resolve(feed, station)
+        lines = _line_filter(line)
+        via = feed.resolve(toward) if toward and toward.strip() else None
+    except (ValueError, RuntimeError) as e:
+        return station_error(e)
+    now, count = when.now(), max(1, min(count, 40))
+    over = Overlay(feed)
+    rows, seen = [], set()
+    for g in feed.departures(st, now - LATE_LOOKBACK, now + timedelta(hours=6)):
+        if lines and g.trip.line not in lines:
+            continue
+        if via and via.stop_id not in {x.station for x in g.trip.times[g.i + 1:]}:
+            continue
+        if len(rows) >= count + 6 and g.depart > now:
+            break
+        seen.add(g.trip.train)
+        # Without live data, a train whose time has passed has gone.
+        x = over.leg(g)
+        if x.get("_departed") or x["_expected"] < now - (GRACE if "status" in x else timedelta(0)):
+            continue
+        d = {}
+        if g.trip.train:
+            d["train"] = g.trip.train
+        d |= {"line": LINES[g.trip.line].name, "final_stop": g.trip.toward, "depart": fmt_time_on(g.depart, now.date())}
+        d |= {k: v for k, v in x.items() if k[0] != "_" and k != "expected_arrive"}
+        rows.append((x["_expected"], {"summary": f"{name_train(g)} to {g.trip.toward} leaves at {d['depart']}."
+                                      + _status_text(d), **d}))
+    if not (lines or via):
+        for t in (over.boards.get(st.stop_id) or {}).values():
+            if t.train in seen or not t.scheduled or feed.train(t.train, now.date()):
+                continue
+            expected = t.scheduled + _late(t.late)
+            who = f"{t.operator} train" if t.operator else "Extra NJ Transit train"
+            d = {"train": t.train, "line": t.line, "final_stop": t.destination, "depart": fmt_time(t.scheduled)}
+            if t.operator:
+                d["operator"] = t.operator
+                d["ticket_note"] = f"{t.operator}'s train: NJ Transit tickets usually aren't accepted."
+            if t.track:
+                d["track"] = t.track
+            d["status"] = "cancelled" if t.cancelled else live.late_text(t.late) or t.status
+            if expected > t.scheduled:
+                d["expected_depart"] = fmt_time(expected)
+            rows.append((expected, {"summary": f"{who} {t.train} to {t.destination} leaves at {d['depart']}."
+                                    + _status_text(d), **d}))
+    rows.sort(key=lambda r: r[0])
+    result = {"station": st.name, "as_of": fmt_time(now),
+              "source": "live board and timetable" if over.boards else "published timetable",
+              "departures": [d for _, d in rows[:count]], **outside_warning(feed, now.date())}
+    if via:
+        result["toward"] = via.name
+    if not rows:
+        result["note"] = "No departures like that in the next six hours."
+    lines_here = lines or st.lines
+    found = alerts.for_trip(over.alerts, lines_here, {st.name})
+    if found:
+        result["service_alerts"] = [a.to_dict() for a in found[:ALERT_LIMIT]]
+        if len(found) > ALERT_LIMIT:
+            result["more_alerts"] = len(found) - ALERT_LIMIT
+    return result | over.result()
+
+
+def train_status(number: str) -> dict:
+    n = re.sub(r"\D", "", number).lstrip("0")
+    if not n:
+        return {"error": f"'{number}' isn't a train number. Light rail trains have none; use station_departures."}
+    now = when.now()
+    try:
+        feed = FEEDS.get("rail")
+    except RuntimeError as e:
+        return {"error": str(e)}
+    out: dict = {"train": n, "as_of": fmt_time(now)}
+    # After midnight a train may belong to yesterday's timetable.
+    days = [now.date() - timedelta(days=1), now.date()] if now.hour < 4 else [now.date()]
+    trip, day = next(((t, d) for d in days if (t := feed.train(n, d))), (None, now.date()))
+    if trip:
+        out |= {"line": LINES[trip.line].name, "final_stop": trip.toward}
+    known, note = alerts.current()
+    a = alerts.by_train(known).get(n)
+    if a:
+        out["alert"] = a.headline
+        out["status"] = a.train_status
+    stops = []
+    try:
+        stops = live.train_stops(n)
+        pos = live.train_position(n)
+        if pos:
+            out["position"] = pos
+            if out.get("status") != "cancelled" and pos.get("status"):
+                out["status"] = pos["status"]
+        elif not a:
+            out["position_note"] = "It isn't reporting a position: not running yet, finished, or not running today."
+    except LiveDataError as e:
+        out["live_note"] = str(e)
+    if stops:
+        out["stops"] = [{k: v for k, v in {
+            "station": s.name, "scheduled": fmt_time(s.depart) if s.depart else None,
+            "expected": fmt_time(s.arrive) if s.arrive else None, "departed": s.departed, "status": s.status}.items()
+            if v not in (None, "")} for s in stops]
+        out["stops_source"] = "live"
+    elif trip:
+        out["stops"] = [{"station": feed.stations[t.station].name, "scheduled": fmt_time(when.service_dt(day, t.dep))}
+                        for t in trip.times]
+        out["stops_source"] = "published timetable"
+    else:
+        later = next((d for k in range(1, 8) if feed.train(n, d := now.date() + timedelta(days=k))), None)
+        out["note"] = f"No NJ Transit train {n} is in today's timetable." + (
+            f" It next runs on {later:%A}, {later.isoformat()}." if later else "")
+    if note:
+        out["alerts_note"] = note
+    return out

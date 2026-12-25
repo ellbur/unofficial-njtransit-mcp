@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "njtransit-mcp"
+version = "0.1.0"
+description = "MCP server for NJ Transit trains, light rail and buses: timetables plus live status"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "mcp>=2.3,<3",
+    "anyio>=4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+njtransit-mcp = "njtransit_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["transit_core", "njtransit_mcp"]
