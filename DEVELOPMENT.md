@@ -41,18 +41,22 @@ A server for several agencies can call each one's `register(server, prefix)`.
 There are also GTFS-realtime feeds, which need the same login and only cover trips already
 running. They aren't used: the boards say more.
 
-**The live APIs haven't been tried.** `live.py` follows NJ Transit's PDFs and is tested against a
-stand-in (`tests/conftest.py`). With a login, check first:
+**What the live APIs really answer** (checked December 31, 2026; the PDFs don't say all of it):
 
-- Which board has Secaucus's trains (`SE` and `TS` are both asked).
-- Whether `sched_dep_time` on a bus board is the time at that stop or when the trip began
-  (either is matched).
-- What `STATUS` says for a cancelled train (anything with "cancel" is taken as that).
-- Whether a stop number works for Port Authority, or it needs `PABT`.
+- A bus board reaches about three hours ahead. `departuretime` is when the bus is expected, as a clock time, and
+  "in 8 mins" is in `departurestatus`. `sched_dep_time` is for that stop, and nearly always matches the timetable.
+- "EMPTY" in a bus board's field means that there's nothing in it. A bus with no vehicle and exactly its scheduled
+  time isn't being tracked, so results call it scheduled, not on time.
+- Nearly every bus is `HALF_EMPTY`, so that's given only as "not full".
+- Any stop number works, Port Authority's (26229) too; `PABT` gives the same.
+- Bus positions have no destination, and repeat each bus over a wide area. Guessing it from
+  the timetable was wrong too often, so results say that it isn't known.
+- Secaucus's `SE` board has the upper level's trains and `TS` the lower's. A cancelled train's `STATUS` is "CANCELLED".
+- Bus boards follow holiday schedules, but only for those three hours.
 
-**Limits.** 10 rail logins a day (a token lasts 24 hours, and is kept in the data directory), 40,000
-rail requests a day, 100,000 in all (more needs NJ Transit's written consent). `transit_core/quota.py` counts every
-request to the two APIs, logins and retries too, and stops at 36,000 and 90,000 in any 24 hours; tools then give
+**Limits.** 10 rail logins a day (a token lasts 24 hours, and is kept in the data directory), and
+40,000 requests a day: NJ Transit's documents give several limits, and that's the lowest. `transit_core/quota.py` counts
+every request to the two APIs, logins and retries too, and stops at 40,000 in any 24 hours, 36,000 for trains; tools then give
 timetables. Before that, as either fills from half to 90%, answers are shared for longer, from 30 seconds up to 5
 minutes, and it takes a week to go back down after the traffic does. If a new answer can't be had at all, one up to
 10 minutes old is used. Whenever live data is over a minute old, `live_data_age` in the result says so. The count is in the data directory, so it survives restarts and covers every server using that
@@ -88,7 +92,8 @@ its town from Census outlines (`towns.json`, made by `tools/make_towns.py`).
 **The bus timetable has no holidays.** In the data, Christmas on a Friday is an ordinary Friday (the rail
 data is right). NJ Transit's [Holiday Service Guide](https://www.njtransit.com/holiday-service-guide) has a page
 for each holiday with every route's service, which `holidays.py` reads. Routes on a Sunday or Saturday schedule
-get the times of a nearby ordinary one, and routes with no service are left out. If the data ever includes holidays, the guide is ignored.
+get the times of a nearby ordinary one, and routes with no service are left out. NJ Transit added New Year's Eve and New Year's Day to the data itself a
+few days before, and then the data is used and the guide ignored.
 
 **Times known to be wrong are never shown.** On a holiday, a route's ordinary times are used only if NJ Transit
 says that schedule applies. Otherwise the route has no times, and `times_not_known` gives the reason and a link:
@@ -122,7 +127,8 @@ Transportation Center and others are grouped (`BusFeed.HUBS`).
 | Variable | Default | |
 |---|---|---|
 | `NJTRANSIT_USERNAME`, `NJTRANSIT_PASSWORD` | | developer login |
-| `NJTRANSIT_CREDENTIALS` | `~/.config/njtransit-mcp/credentials.env` | a file with those two |
+| `NJTRANSIT_USERNAME_FILE`, `NJTRANSIT_PASSWORD_FILE` | | files to read those from |
+| `NJTRANSIT_CREDENTIALS` | `~/.config/njtransit-mcp/credentials.env` | a file with any of those |
 | `NJTRANSIT_DATA_DIR` | `~/.cache/njtransit-mcp` | timetables, tokens and the count of requests |
 | `NJTRANSIT_GTFS_MAX_AGE_HOURS` | 24 | how often to look for new timetables |
 | `NJTRANSIT_GEOCODER_URL` | OpenStreetMap's Nominatim | another Nominatim server |

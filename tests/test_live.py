@@ -1,5 +1,6 @@
 """Live data and alerts laid over the timetable, against a stand-in for NJ Transit's APIs."""
 
+import re
 import time
 from datetime import date, datetime, timedelta
 
@@ -101,6 +102,15 @@ def test_login_is_saved_renewed_and_not_repeated(njt):
     assert njt.count("getToken") == 2
 
 
+def test_login_in_files_of_its_own(tmp_path):
+    (tmp_path / "user").write_text("someone\n")
+    (tmp_path / "password").write_text("se=cret\n")
+    live.CREDENTIALS.write_text(f"NJTRANSIT_USERNAME_FILE={tmp_path}/user\nNJTRANSIT_PASSWORD_FILE={tmp_path}/password\n")
+    assert live.credentials() == ("someone", "se=cret")
+    (tmp_path / "password").unlink()
+    assert live.credentials() is None
+
+
 def test_refused_login_stops_before_the_daily_limit(njt):
     njt.refuse_login = True
     for _ in range(12):
@@ -129,7 +139,7 @@ def test_old_data_is_better_than_none_and_says_its_age(njt, monkeypatch):
     monkeypatch.setattr(time, "monotonic", lambda: 1e6 + clock[0])
     monkeypatch.setattr(when, "now", lambda: NOW + timedelta(seconds=clock[0]))
     njt.boards["NY"] = [board_item("3833", "8:10", late=12, status="in 22 Min"), board_item("3835", "8:40")]
-    njt.bus_boards["26229"] = [bus_entry("161", "PATERSON", "in 14 mins", "8:10")]
+    njt.bus_boards["26229"] = [bus_entry("161 PATERSON", "08:14", "08:10:00", "in 14 mins")]
     r = trains.next_trains("NYP", "Trenton", 2)
     assert "live_data_age" not in r and "in 22 Min" in str(r)
     buses.departures("PABT", None, 10)
@@ -145,35 +155,48 @@ def test_old_data_is_better_than_none_and_says_its_age(njt, monkeypatch):
     assert "daily limit" in r["live_note"] and "live_data_age" not in r
 
 
-def bus_entry(route, header, text, sched, **k):
-    return {"public_route": route, "header": header, "departuretime": text, "lanegate": k.get("gate", ""), "passload": "LIGHT",
-            "vehicle_id": "5", "remarks": "", "sched_dep_time": f"12/28/2026 {sched}:00 AM"}
+def bus_entry(header, expected, sched, status=None, vehicle="5", **k):
+    """As the real API answers: "EMPTY" is a field with nothing in it."""
+    return {"public_route": re.match(r"\d+", header).group(0), "header": header, "departuretime": f"{expected} AM",
+            "departurestatus": status or f"{expected} AM", "lanegate": k.get("gate", "EMPTY"), "vehicle_id": vehicle,
+            "passload": k.get("load", "HALF_EMPTY"), "remarks": "EMPTY", "sched_dep_time": f"12/28/2026 {sched} AM",
+            "timing_point_id": "EMPTY", "message": None}
 
 
 def test_live_buses(njt):
-    njt.bus_boards["26229"] = [bus_entry("161", "PATERSON   ", "in 14 mins", "8:10", gate="311"),
-                               bus_entry("190", "PATERSON", "in 3 mins", "8:03")]
+    njt.bus_boards["26229"] = [bus_entry("161 PATERSON", "08:14", "08:10:00", "in 14 mins", gate="311_2"),
+                               bus_entry("190 NWRK PENN STA", "08:03", "08:03:00", "in 3 mins", gate="Market_EB"),
+                               bus_entry("199T PATERSON", "09:00", "09:00:00", vehicle="EMPTY", load="no data")]
     r = buses.departures("PABT", None, 10)
     by = {d["route"]: d for d in reversed(r["departures"])}
-    assert by["161"]["status"] == "4 min late" and by["161"]["gate"] == "311" and by["161"]["crowding"] == "many seats"
-    assert by["165"]["status"] == "scheduled"
-    assert "not matched" in by["190"]["status"]
+    assert by["161"]["status"] == "4 min late" and by["161"]["gate"] == "311" and by["161"]["crowding"] == "not full"
+    assert by["161"]["vehicle"] == "5"
+    assert "not on the live board" in by["165"]["status"]  # the board reaches 9:00
+    assert by["190"]["status"] == "on the live board; not in the timetable" and "gate" not in by["190"]
+    assert by["190"]["toward"] == "Newark Penn Station"
+    assert "not tracked yet" in by["199T"]["status"] and "vehicle" not in by["199T"] and "crowding" not in by["199T"]
+    assert "EMPTY" not in str(r)
 
 
-def test_live_bus_matched_by_when_its_trip_began(njt):
-    njt.bus_boards["27340"] = [bus_entry("161P", "PATERSON", "in 55 mins", "9:10")]
-    live_now = [d for d in buses.departures("stop 27340", None, 5)["departures"]]
-    assert live_now[0]["status"] == "scheduled"  # the board only covers the next hour or so
-    njt.bus_boards["27340"] = []
+def test_a_bus_nobody_tracks_is_only_scheduled(njt):
+    njt.bus_boards["26229"] = [bus_entry("161 PATERSON", "08:10", "08:10:00", "in 10 mins", vehicle="EMPTY", load="N/A", gate="B_3")]
+    d = next(d for d in buses.departures("PABT", None, 10)["departures"] if d["route"] == "161")
+    assert d["status"] == "scheduled" and "expected" not in d and d["gate"] == "B-3"
+
+
+def test_live_bus_around_midnight(njt):
+    e = bus_entry("161 PATERSON", "12:04", "08:10:00") | {"sched_dep_time": "12/28/2026 11:58:00 PM"}
+    njt.bus_boards["26229"] = [e]
+    b = live.bus_board("26229")[0][0]
+    assert b.expected - b.scheduled == timedelta(minutes=6)
 
 
 def test_bus_vehicles(njt):
-    njt.vehicles = [{"VehicleLat": "40.918", "VehicleLong": "-74.17", "VehicleID": "7", "VehicleRoute": "161",
-                     "VehicleDestination": "161 PATERSON", "VehiclePassengerLoad": "HEAVY",
-                     "VehicleScheduledDeparture": "12/28/2026 7:10:00 AM"},
-                    {"VehicleLat": "40.9", "VehicleLong": "-74.1", "VehicleRoute": "165"}]
+    v = {"VehicleLat": "40.918", "VehicleLong": "-74.17", "VehicleID": "7", "VehicleRoute": "161", "VehicleDestination": "",
+         "VehiclePassengerLoad": "HALF_EMPTY", "VehicleScheduledDeparture": "12/28/2026 7:10:00 AM"}
+    njt.vehicles = [v, dict(v), {"VehicleLat": "40.9", "VehicleLong": "-74.1", "VehicleRoute": "165", "VehicleID": "8"}]
     r = buses.vehicles("161")
-    assert len(r["vehicles"]) == 1 and r["vehicles"][0]["near"].endswith("Paterson")
+    assert len(r["vehicles"]) == 1 and r["vehicles"][0]["near"].endswith("Paterson") and "doesn't say which way" in r["note"]
 
 
 def test_alerts_are_matched_and_deduplicated(advisories):

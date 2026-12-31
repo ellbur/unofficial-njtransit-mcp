@@ -50,4 +50,6 @@ NJTRANSIT_USERNAME=...
 NJTRANSIT_PASSWORD=...
 ```
 
+or `NJTRANSIT_USERNAME_FILE` and `NJTRANSIT_PASSWORD_FILE`, each naming a file with only that in it.
+
 See [DEVELOPMENT.md](DEVELOPMENT.md) for the tools, configuration and NJ Transit's quirks.

@@ -11,14 +11,15 @@ What's peculiar to these APIs:
   a server that keeps being refused stops asking before it uses them up.
 - Errors come as {"errorMessage": ...}, sometimes with HTTP 500, sometimes with 200.
 - Times are New York time as text, in a different format in each API.
-- NJ Transit's terms: serve riders from our own server, not theirs; at most 100,000 requests a
-  day, of which 40,000 for trains (QUOTA counts them); don't say the data is real time when it's over a minute old.
+- NJ Transit's terms: serve riders from our own server, not theirs; at most 40,000 requests a
+  day (QUOTA counts them); don't say the data is real time when it's over a minute old.
 """
 
 from __future__ import annotations
 
 import functools
 import json
+import logging
 import os
 import re
 import secrets
@@ -36,8 +37,9 @@ from transit_core import when
 from transit_core.cache import LiveDataError, SharedCache
 from transit_core.quota import DailyQuota
 
-from .feeds import DATA_DIR, USER_AGENT
+from .feeds import DATA_DIR, USER_AGENT, sign_text
 
+log = logging.getLogger(__name__)
 CREDENTIALS = Path(os.environ.get("NJTRANSIT_CREDENTIALS") or Path.home() / ".config/njtransit-mcp/credentials.env")
 RAIL_URL = os.environ.get("NJTRANSIT_RAIL_API", "https://raildata.njtransit.com/api/TrainData")
 BUS_URL = os.environ.get("NJTRANSIT_BUS_API", "https://pcsdata.njtransit.com/api/BUSDV2")
@@ -47,8 +49,9 @@ OLDEST = 600  # if a new answer can't be had, one up to this old is better than 
 SAY_AGE = 60  # NJ Transit's terms: don't call anything older real time
 TOKEN_SECONDS = 23 * 3600
 MAX_LOGINS_PER_DAY = 6  # of the 10 allowed
-# Under NJ Transit's 100,000 and 40,000. The rest is for downloads and alerts, which aren't counted.
-QUOTA = DailyQuota(DATA_DIR / "requests.sqlite", 90_000, {"train": 36_000})
+# NJ Transit's documents give several limits, and this is the lowest. The rail API's manual has the
+# same for it alone, so trains stop a little sooner.
+QUOTA = DailyQuota(DATA_DIR / "requests.sqlite", 40_000, {"train": 36_000})
 
 
 class NoLogin(LiveDataError):
@@ -66,6 +69,12 @@ def credentials() -> tuple[str, str] | None:
                 found.setdefault(k.strip().removeprefix("export "), v.strip().strip("'\""))
     except OSError:
         pass
+    for k in ("NJTRANSIT_USERNAME", "NJTRANSIT_PASSWORD"):  # or the name of a file that has just that
+        if k not in found and (path := found.get(f"{k}_FILE")):
+            try:
+                found[k] = Path(path).expanduser().read_text().strip()
+            except (OSError, ValueError) as e:
+                log.error("%s_FILE can't be read: %s", k, type(e).__name__)
     user, password = found.get("NJTRANSIT_USERNAME"), found.get("NJTRANSIT_PASSWORD")
     return (user, password) if user and password else None
 
@@ -301,6 +310,7 @@ def board(name: str) -> tuple[list[LiveTrain], list[str]]:
             raise LiveDataError("NJ Transit's train data couldn't be read.")
         for m in r.get("STATIONMSGS") or []:
             text = re.sub(r"\s+", " ", m.get("MSG_TEXT") or "").strip()
+            text = re.sub(r"(?<=\w)\?(?=s\b)", "'", text)  # "Saturday?s": it loses curly apostrophes
             if text and text not in messages:
                 messages.append(text)
         for i in r.get("ITEMS") or []:
@@ -344,42 +354,65 @@ def train_position(number: str) -> dict | None:
 
 @dataclass
 class LiveBus:
-    sign: str  # "164", "113N"
+    route: str  # "163"
+    sign: str  # "163T"
     toward: str
     gate: str
-    expected: datetime | None
-    scheduled: datetime | None  # at the stop, or where the trip began
+    scheduled: datetime | None  # at this stop
+    expected: datetime | None  # None if the board only repeats the timetable
     crowding: str
     vehicle: str
-    remarks: str
 
 
-CROWDING = {"EMPTY": "many seats", "LIGHT": "many seats", "MEDIUM": "some seats", "HEAVY": "standing room", "FULL": "full"}
+# Nearly every bus says HALF_EMPTY, so it may only mean that there's room.
+CROWDING = {"HALF_EMPTY": "not full", "FULL": "full"}
+
+
+def _said(s: str | None) -> str:
+    """A field of BUSDATA's, which writes "EMPTY" for one with nothing in it."""
+    s = (s or "").strip()
+    return "" if s == "EMPTY" else s
+
+
+def _gate(s: str) -> str:
+    """"212_1" -> "212", "B_3" -> "B-3". "MKT_E" and "Market_Broad_EB" aren't on any sign."""
+    if m := re.fullmatch(r"(\d{3})_\d+", s):
+        return m.group(1)
+    return s.replace("_", "-") if re.fullmatch(r"\d+|[A-Z](?:_?\d+)?", s) else ""
 
 
 def bus_board(stop_id: str) -> tuple[list[LiveBus], str | None]:
-    """(buses due at a stop in the next hour, NJ Transit's message there if any)."""
+    """(buses due at a stop in the next three hours or so, NJ Transit's message there if any)."""
     r, at = bus.call_at("getBusDV", stop=stop_id, direction="", route="", IP="")
     if not isinstance(r, dict):
         raise LiveDataError("NJ Transit's bus data couldn't be read.")
     out = []
     for t in r.get("DVTrip") or []:
-        text = (t.get("departuretime") or "").strip()
-        expected = None
-        if m := re.search(r"in (\d+) min", text, re.I):
-            expected = at + timedelta(minutes=int(m.group(1)))
-        elif re.search(r"approach|arriv|now|due|board", text, re.I):
-            expected = at
-        load = (t.get("passload") or "").strip().upper()
-        out.append(LiveBus((t.get("public_route") or "").strip(), (t.get("header") or "").strip(),
-                           (t.get("lanegate") or "").strip(), expected, parse_time(t.get("sched_dep_time")),
-                           CROWDING.get(load, load.lower()), (t.get("vehicle_id") or "").strip(),
-                           (t.get("remarks") or "").strip()))
+        route, header = _said(t.get("public_route")).upper(), _said(t.get("header"))
+        sign, _, toward = header.partition(" ")
+        if not (route and re.fullmatch(rf"{re.escape(route)}[A-Z]*", sign)):  # "13V CHANCELLOR & WOOLSEY"
+            sign, toward = route, header
+        scheduled, vehicle = parse_time(t.get("sched_dep_time")), _said(t.get("vehicle_id"))
+        status, expected = _said(t.get("departurestatus")), None
+        try:
+            clock = datetime.strptime(_said(t.get("departuretime")), "%I:%M %p").time()
+            expected = datetime.combine((scheduled or at).date(), clock, when.TZ)
+            gap = expected - (scheduled or at)  # around midnight it's another day's
+            expected += timedelta(days=(gap < timedelta(hours=-12)) - (gap > timedelta(hours=12)))
+        except ValueError:
+            if m := re.search(r"in (\d+) min", status, re.I):
+                expected = at + timedelta(minutes=int(m.group(1)))
+        # A bus with no vehicle and exactly its scheduled time isn't being tracked.
+        if not vehicle and expected and scheduled and expected == scheduled.replace(second=0) and "aboard" not in status.lower():
+            expected = None
+        out.append(LiveBus(route, sign, sign_text(toward), _gate(_said(t.get("lanegate"))), scheduled, expected,
+                           CROWDING.get(_said(t.get("passload")).upper(), ""), vehicle))
     message = r.get("message")
     message = message.get("message") if isinstance(message, dict) else message
-    return out, (message or "").strip() or None
+    return out, _said(message) or None
 
 
 def bus_positions(lat: float, lon: float, radius_m: float) -> list[dict]:
     r = bus.call("getVehicleLocations", lat=f"{lat:.4f}", lon=f"{lon:.4f}", radius=str(round(radius_m * 3.281)), mode="BUS")
-    return r if isinstance(r, list) else []
+    # Over a wide area each bus comes several times.
+    return list({v.get("VehicleID"): v for v in r}.values()) if isinstance(r, list) else []

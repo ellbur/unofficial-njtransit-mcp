@@ -18,6 +18,7 @@ from .feeds import FEEDS
 from .trains import outside_warning, station_error
 
 AHEAD_DAYS = 7
+NEAR_M = 400  # a bus this close to a stop is about there
 MAX_STOP_BOARDS = 6  # live boards per answer: a corner or terminal is several stops
 NEARBY_METERS = 600  # how far to look for a stop near the one asked for
 ALERT_LIMIT = 5
@@ -345,9 +346,10 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
     return result
 
 
-def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.LiveBus], list[tuple[str, live.LiveBus]], str | None, list[str]]:
+def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.LiveBus], list[tuple[str, live.LiveBus]], str | None, list[str], set[int]]:
     """Match NJ Transit's live boards for the stops at corner to timetable departures.
-    Returns ({stop-time position: live bus}, [(stop id, bus)] not matched, error, messages)."""
+    Returns ({stop-time position: live bus}, [(stop id, bus)] not matched, error, messages,
+    the positions that should have been on a board and weren't)."""
     order: list[int] = []
     soon = when.now() + timedelta(minutes=75)
     for dt, _, p in deps:
@@ -355,13 +357,13 @@ def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.L
             order.append(feed.st_stop[p])
     if all_stops:  # buses the timetable can't tell about today
         order += [s for s in corner.stops if s not in order]
-    matched, extra, messages = {}, [], []
+    matched, extra, messages, missing = {}, [], [], set()
     for s in order[:MAX_STOP_BOARDS]:
         stop_id = feed.stops[s]["stop_id"]
         try:
             board, message = live.bus_board(stop_id)
         except LiveDataError as e:
-            return matched, extra, str(e), messages
+            return matched, extra, str(e), messages, missing
         if message and message not in messages:
             messages.append(message)
         for b in board:
@@ -370,19 +372,19 @@ def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.L
                 if feed.st_stop[p] != s or p in matched or b.scheduled is None:
                     continue
                 t = feed.trips[ti]
-                if b.sign.upper() not in (t.sign.upper(), t.route.upper()):
+                if b.route != re.sub(r"(?<=\d)[A-Z]+$", "", t.route.upper()) and b.route != t.route.upper():
                     continue
-                # NJ Transit's docs don't say if the scheduled time is this stop's or the
-                # start of the trip's, so take either.
-                began = dt - timedelta(seconds=feed.st_time[p] - feed.st_time[feed.trip_first[ti]])
-                off = min(abs(dt - b.scheduled), abs(began - b.scheduled))
-                if off <= timedelta(minutes=1) and (best is None or off < best[0]):
-                    best = (off, p)
+                off = abs(dt - b.scheduled)
+                rank = (b.sign != t.sign.upper(), off)
+                if off <= timedelta(minutes=1) and (best is None or rank < best[0]):
+                    best = (rank, p)
             if best:
                 matched[best[1]] = b
             else:
                 extra.append((stop_id, b))
-    return matched, extra, None, messages
+        until = max((b.scheduled for b in board if b.scheduled), default=None)
+        missing |= {p for dt, _, p in deps if until and dt < until and feed.st_stop[p] == s and p not in matched}
+    return matched, extra, None, messages, missing
 
 
 @live.tells_age
@@ -400,7 +402,7 @@ def departures(stop, route, count) -> dict:
         return result | {"note": f"Route {r} doesn't stop at {corner.name}."}
     deps = feed.departures(corner, now - LATE_LOOKBACK, now + timedelta(hours=6), r, sign)
     hidden = {x for x in ({r} if r else corner.routes) if x in feed.service(now.date()).unknown}
-    matched, extra, error, messages = _live(feed, corner, deps, bool(hidden)) if deps or hidden else ({}, [], None, [])
+    matched, extra, error, messages, missing = _live(feed, corner, deps, bool(hidden)) if deps or hidden else ({}, [], None, [], set())
     rows = []
     for dt, ti, p in deps:
         b = matched.get(p)
@@ -413,7 +415,8 @@ def departures(stop, route, count) -> dict:
             d["expected"] = fmt_time(expected)
             d["status"] = "on time" if abs(minutes) <= 1 else f"{abs(minutes)} min {'late' if minutes > 0 else 'early'}"
         else:
-            d["status"] = "scheduled"
+            d["status"] = "scheduled" if p not in missing else (
+                "scheduled, but not on the live board: it may have left early or not be running")
         if b:
             d |= {k: v for k, v in (("gate", b.gate), ("crowding", b.crowding), ("vehicle", b.vehicle)) if v}
         s = f"Route {d['route']} toward {d['toward']} leaves at {d['depart']}"
@@ -423,11 +426,13 @@ def departures(stop, route, count) -> dict:
             s += f", gate {d['gate']}"
         rows.append((expected, {"summary": s + ".", **d}))
     for stop_id, b in extra:
-        if b.expected and (not r or re.match(rf"{re.escape(r)}[A-Z]*$", b.sign)):
-            d = {"route": b.sign, "toward": b.toward, "expected": fmt_time(b.expected), "board_stop_id": stop_id,
-                 "status": "live; not matched to the timetable"}
+        leaves = b.expected or b.scheduled
+        if leaves and leaves >= now - timedelta(minutes=1) and (not r or b.route == re.sub(r"(?<=\d)[A-Z]+$", "", r)) and (
+                not sign or b.sign == sign.upper()):
+            d = {"route": b.sign, "toward": b.toward, "expected": fmt_time(leaves), "board_stop_id": stop_id,
+                 "status": "on the live board" + ("" if b.expected else ", not tracked yet") + "; not in the timetable"}
             d |= {k: v for k, v in (("gate", b.gate), ("crowding", b.crowding)) if v}
-            rows.append((b.expected, {"summary": f"Route {b.sign} toward {b.toward} expected at {d['expected']}.", **d}))
+            rows.append((leaves, {"summary": f"Route {b.sign} toward {b.toward} expected at {d['expected']}.", **d}))
     rows.sort(key=lambda x: x[0])
     result["source"] = "live boards and timetable" if matched or extra else "published timetable"
     number = feed.stop_numbered(stop)
@@ -476,21 +481,19 @@ def vehicles(route) -> dict:
     for v in found:
         if (v.get("VehicleRoute") or "").strip().upper() != r:
             continue
-        head = (v.get("VehicleDestination") or "").strip()
-        if sign and not head.upper().startswith(sign + " "):
-            continue
         try:
             at = (float(v["VehicleLat"]), float(v["VehicleLong"]))
         except (KeyError, TypeError, ValueError):
             continue
         near = min((c for c in feed.corners if r in c.routes), key=lambda c: meters(*at, c.lat, c.lon))
-        began = live.parse_time(v.get("VehicleScheduledDeparture"))
+        by = meters(*at, near.lat, near.lon) < 2 * NEAR_M
         load = (v.get("VehiclePassengerLoad") or "").strip().upper()
-        d = {"vehicle": v.get("VehicleID"), "sign": head, "near": near.name, "lat": at[0], "lon": at[1]}
-        if began:
-            d["trip_started"] = fmt_time(began)
-        if load:
-            d["crowding"] = live.CROWDING.get(load, load.lower())
+        d = {"vehicle": v.get("VehicleID"), "near": near.name if by else "not near any of its stops", "lat": at[0], "lon": at[1]}
+        if load in live.CROWDING:
+            d["crowding"] = live.CROWDING[load]
         out.append(d)
-    return {"route": r, "as_of": fmt_time(when.now()), "vehicles": out,
-            **({} if out else {"note": "No buses on this route are reporting a position now."})}
+    # Working it out from the timetable was wrong for a third of the buses it could be checked for.
+    note = ("NJ Transit doesn't say which way these buses are going" + (f", or which are the {sign}" if sign else "") +
+            ". bus_departures at a stop has its buses' vehicle numbers and where they go."
+            if out else "No buses on this route are reporting a position now.")
+    return {"route": r, "as_of": fmt_time(when.now()), "vehicles": out, "note": note}

@@ -656,9 +656,15 @@ def train_status(number: str) -> dict:
     except LiveDataError as e:
         out["live_note"] = str(e)
     if stops:
+        ours = {c: n for n, codes in live.STATION_CODES.items() for c in codes}
+
+        def said(s):  # "OnTime" stays on one that's expected late, and "BOARDING" on one it has left
+            late = s.arrive and s.depart and s.arrive - s.depart >= timedelta(minutes=2)
+            return "" if s.departed or (late and s.status == "OnTime") else {"OnTime": "on time"}.get(s.status, s.status)
+
         out["stops"] = [{k: v for k, v in {
-            "station": s.name, "scheduled": fmt_time(s.depart) if s.depart else None,
-            "expected": fmt_time(s.arrive) if s.arrive else None, "departed": s.departed, "status": s.status}.items()
+            "station": ours.get(s.code, s.name), "scheduled": fmt_time(s.depart) if s.depart else None,
+            "expected": fmt_time(s.arrive) if s.arrive else None, "departed": s.departed, "status": said(s)}.items()
             if v not in (None, "")} for s in stops]
         out["stops_source"] = "live"
     elif trip:
