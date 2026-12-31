@@ -246,7 +246,29 @@ def test_bus_vehicles(njt):
          "VehiclePassengerLoad": "HALF_EMPTY", "VehicleScheduledDeparture": "12/28/2026 7:10:00 AM"}
     njt.vehicles = [v, dict(v), {"VehicleLat": "40.9", "VehicleLong": "-74.1", "VehicleRoute": "165", "VehicleID": "8"}]
     r = buses.vehicles("161")
-    assert len(r["vehicles"]) == 1 and r["vehicles"][0]["near"].endswith("Paterson") and "doesn't say which way" in r["note"]
+    assert len(r["vehicles"]) == 1 and r["vehicles"][0]["near"].endswith("Paterson") and "toward" not in r["vehicles"][0]
+    assert "doesn't say where" in r["note"]
+
+
+def test_where_a_bus_is_going(njt):
+    def stops(*calls):
+        return [{"StopID": s, "SchedDepTime": f"12/28/2026 {t}:00 AM"} for s, t in calls]
+
+    def bus(n):
+        return {"VehicleLat": "40.918", "VehicleLong": "-74.17", "VehicleID": n, "VehicleRoute": "161", "VehicleInternalTripNumber": n}
+
+    # Nearly at the same place: one arriving, one yet to leave, and one on a trip the timetable doesn't have.
+    njt.bus_trips = {"1": stops(("26229", "9:10"), ("27340", "9:50"), ("27328", "9:55")),
+                     "2": stops(("27329", "8:20"), ("26229", "9:05")), "3": stops(("27329", "7:00"), ("26229", "7:45"))}
+    njt.vehicles = [bus(n) for n in ("1", "2", "3", "4")]
+    r = buses.vehicles("161")
+    got = {v["vehicle"]: v for v in r["vehicles"]}
+    assert got["1"]["sign"] == "161P" and got["1"]["toward"].startswith("Paterson") and got["1"]["trip_starts"] == "9:10 AM"
+    assert got["2"]["toward"] == "New York"
+    assert "sign" not in got["3"] and got["3"]["toward"].startswith("Port Authority") and "trip_starts" not in got["3"]
+    assert "toward" not in got["4"] and "doesn't say where" in r["note"]
+    n = njt.count("getTripStops")
+    assert buses.vehicles("161")["vehicles"] == r["vehicles"] and njt.count("getTripStops") == n  # kept
 
 
 def test_alerts_are_matched_and_deduplicated(advisories):

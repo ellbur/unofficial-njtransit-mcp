@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
 
 from transit_core import when
@@ -13,12 +15,13 @@ from transit_core.places import walk_minutes
 from transit_core.names import normalize
 from transit_core.when import fmt_time, fmt_time_on
 
-from . import alerts, holidays, live
+from . import alerts, holidays, live, not_running
 from .feeds import FEEDS
 from .trains import outside_warning, station_error
 
 AHEAD_DAYS = 7
 NEAR_M = 400  # a bus this close to a stop is about there
+MAX_TRIPS = 40  # buses on a route whose trips are looked up
 MAX_STOP_BOARDS = 6  # live boards per answer: a corner or terminal is several stops
 NEARBY_METERS = 600  # how far to look for a stop near the one asked for
 ALERT_LIMIT = 5
@@ -150,6 +153,21 @@ def bus_dict(feed, ti: int, p: int, depart: datetime, day: date | None) -> dict:
         d["estimated"] = True
     if trip.note:
         d["fare_note"] = "exact fare only" if trip.note == "exact fare" else trip.note
+    return d
+
+
+def _off(feed, day: date) -> dict[tuple[int, date], alerts.Alert]:
+    """{(trip, the day it leaves): the alert} for buses NJ Transit says won't run around day."""
+    known, _ = alerts.current()
+    return {(ti, d): a for d in (day - timedelta(days=1), day) for ti, a in not_running.buses(feed, known, d).items()}
+
+
+def _mark_off(feed, d: dict, off: dict, ti: int, p: int, depart: datetime) -> dict:
+    """d, marked cancelled if it's one of those."""
+    start = (depart - timedelta(seconds=feed.st_time[p])).date()  # its service day
+    if a := off.get((ti, start)):
+        d |= {"cancelled": True, "status": "cancelled (NJ Transit alert)", "alert": a.headline}
+        d["summary"] = "CANCELLED: " + d["summary"]
     return d
 
 
@@ -302,11 +320,13 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
     deps = _once(feed, feed.departures(origin, ws, we, r, sign), feed.stop_numbered(from_stop))
     hidden = feed.service(day).unknown if feed.covers(day) else {}
     hidden = {x: hidden[x] for x in ({r} if r else (origin.routes & dest.routes if dest else None) or origin.routes) if x in hidden}
+    off = _off(feed, day)
     if dest is None:
         result["departures"] = []
         for dt, ti, p in deps[:max_results]:
             d = bus_dict(feed, ti, p, dt, day)
-            result["departures"].append({"summary": f"Route {d['route']} toward {d['toward']} leaves at {d['depart']}.", **d})
+            result["departures"].append(_mark_off(
+                feed, {"summary": f"Route {d['route']} toward {d['toward']} leaves at {d['depart']}.", **d}, off, ti, p, dt))
         if len(deps) > max_results:
             result["more_available"] = len(deps) - max_results
         result["by_route"] = _by_route(feed, deps, day)
@@ -323,7 +343,8 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
                                     "says which each bus leaves from.")
     else:
         rides = feed.rides(origin, dest, ws, we, r, sign, prefer)
-        result["trips"] = [ride_dict(feed, x, origin, dest, day) for x in rides[:max_results]]
+        result["trips"] = [_mark_off(feed, ride_dict(feed, x, origin, dest, day), off, x.trip, x.board, x.depart)
+                           for x in rides[:max_results]]
         if len(rides) > max_results:
             result["more_available"] = len(rides) - max_results
         if len(rides) < 3 and not dest.stop_id.startswith(TOWN) and (near := _nearby(feed, origin, dest, ws, we, r, sign, day)):
@@ -434,7 +455,7 @@ def departures(stop, route, count) -> dict:
     deps = _once(feed, every, feed.stop_numbered(stop))
     hidden = {x for x in ({r} if r else corner.routes) if x in feed.service(now.date()).unknown}
     matched, extra, error, messages, missing = _live(feed, corner, deps, every, bool(hidden)) if deps or hidden else ({}, [], None, [], set())
-    rows = []
+    rows, off = [], _off(feed, now.date())
     for dt, ti, p in deps:
         b = matched.get(p)
         expected = b.expected if b and b.expected else None
@@ -463,7 +484,7 @@ def departures(stop, route, count) -> dict:
             s += f", expected {d['expected']} ({d['status']})"
         if "gate" in d:
             s += f", gate {d['gate']}"
-        rows.append((expected, {"summary": s + ".", **d}))
+        rows.append((expected, _mark_off(feed, {"summary": s + ".", **d}, off, ti, p, dt)))
     listed = {(d.get("vehicle"), d["route"]) for _, d in rows}
     for stop_id, b in extra:
         leaves = b.expected or b.scheduled
@@ -507,6 +528,49 @@ def departures(stop, route, count) -> dict:
     return result | route_alerts(routes, now.date())
 
 
+@dataclass
+class _Trip:
+    sign: str | None
+    toward: str
+    starts: datetime | None
+    stops: list[int]
+
+    def to_dict(self) -> dict:
+        d = {"sign": self.sign} if self.sign else {}
+        d["toward"] = self.toward
+        if self.starts and self.starts > when.now():
+            d["trip_starts"] = fmt_time(self.starts)
+        return d
+
+
+def _trip_of(feed, route: str, v: dict) -> _Trip | None:
+    """The trip a bus is on, from NJ Transit's list of the trip's stops: a position doesn't say where
+    the bus is going. Guessing it from the timetable alone was wrong for a third of buses."""
+    try:
+        calls = live.bus_trip(v.get("VehicleInternalTripNumber") or "", v.get("VehicleScheduledDeparture") or "")
+    except LiveDataError:
+        return None
+    if not calls:
+        return None
+    last, starts = calls[-1][0], calls[0][1]
+    stops = [feed.stop_index[i] for i, _ in calls if i in feed.stop_index]
+    fits = []
+    if starts and last in feed.stop_index:
+        for day in {starts.date(), starts.date() - timedelta(days=1)}:
+            secs = (starts - when.service_dt(day, 0)).total_seconds()
+            for ti in feed.trips_on(day, route):
+                p, n = feed.trip_first[ti], feed.trip_count[ti]
+                gap = abs(feed.st_time[p] - secs)
+                if gap <= 90 and feed.st_stop[p + n - 1] == feed.stop_index[last]:
+                    fits.append((abs(n - len(calls)), gap, ti))
+    if fits:
+        t = feed.trips[min(fits)[2]]
+        return _Trip(t.sign.upper(), t.toward, starts, stops)
+    if last not in feed.stop_index:
+        return None
+    return _Trip(None, feed.corners[feed.corner_of[feed.stop_index[last]]].name, starts, stops)
+
+
 @live.tells_age
 def vehicles(route) -> dict:
     try:
@@ -522,22 +586,26 @@ def vehicles(route) -> dict:
     except LiveDataError as e:
         return {"route": r, "error": str(e), "note": "bus_schedule still has its timetable."}
     out = []
-    for v in found:
-        if (v.get("VehicleRoute") or "").strip().upper() != r:
+    mine = [v for v in found if (v.get("VehicleRoute") or "").strip().upper() == r]
+    with ThreadPoolExecutor(6) as pool:
+        going = list(pool.map(lambda v: _trip_of(feed, r, v), mine[:MAX_TRIPS])) + [None] * len(mine[MAX_TRIPS:])
+    for v, trip in zip(mine, going):
+        if sign and trip and trip.sign and trip.sign != sign:
             continue
         try:
             at = (float(v["VehicleLat"]), float(v["VehicleLong"]))
         except (KeyError, TypeError, ValueError):
             continue
-        near = min((c for c in feed.corners if r in c.routes), key=lambda c: meters(*at, c.lat, c.lon))
+        near = min((feed.corners[feed.corner_of[i]] for i in trip.stops) if trip and trip.stops else
+                   (c for c in feed.corners if r in c.routes), key=lambda c: meters(*at, c.lat, c.lon))
         by = meters(*at, near.lat, near.lon) < 2 * NEAR_M
         load = (v.get("VehiclePassengerLoad") or "").strip().upper()
-        d = {"vehicle": v.get("VehicleID"), "near": near.name if by else "not near any of its stops", "lat": at[0], "lon": at[1]}
+        d = {"vehicle": v.get("VehicleID"), **(trip.to_dict() if trip else {}), "near": near.name if by else "not near any of its stops", "lat": at[0], "lon": at[1]}
         if load in live.CROWDING:
             d["crowding"] = live.CROWDING[load]
         out.append(d)
-    # Working it out from the timetable was wrong for a third of the buses it could be checked for.
-    note = ("NJ Transit doesn't say which way these buses are going" + (f", or which are the {sign}" if sign else "") +
-            ". bus_departures at a stop has its buses' vehicle numbers and where they go."
-            if out else "No buses on this route are reporting a position now.")
-    return {"route": r, "as_of": fmt_time(when.now()), "vehicles": out, "note": note}
+    note = "No buses on this route are reporting a position now." if not out else (
+        "NJ Transit's data doesn't say where the buses without toward are going." if any("toward" not in d for d in out) else None)
+    if sign and any("sign" not in d for d in out):
+        note = f"Buses without sign are on route {r}, but may not be {sign}." + (f" {note}" if note else "")
+    return {"route": sign or r, "as_of": fmt_time(when.now()), "vehicles": out, **({"note": note} if note else {})}

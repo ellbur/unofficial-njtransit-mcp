@@ -20,6 +20,7 @@
 |---|---|
 | `feeds.py` | Where the timetables are, and rider names for lines, stations, stops and signs |
 | `alerts.py` | Advisories, and which ones matter to a trip |
+| `not_running.py` | Which trips in the timetable those advisories say won't run |
 | `live.py` | The two live APIs and their login |
 | `holidays.py` | What each bus route runs on a holiday |
 | `pdf_tables.py`, `special.py` | Holiday timetables that are only PDFs: reading them, and matching them to stops |
@@ -49,8 +50,10 @@ running. They aren't used: the boards say more.
   time isn't being tracked, so results call it scheduled, not on time.
 - Nearly every bus is `HALF_EMPTY`, so that's given only as "not full".
 - Any stop number works, Port Authority's (26229) too; `PABT` gives the same.
-- Bus positions have no destination, and repeat each bus over a wide area. Guessing it from
-  the timetable was wrong too often, so results say that it isn't known.
+- Bus positions have no destination, and repeat each bus over a wide area. But `getTripStops` lists the stops of a
+  position's `VehicleInternalTripNumber`, so `bus_vehicles` says where each bus is going from that, asking once per
+  trip. Its "Departed" seems to follow the clock and not the bus, so it isn't used. (Guessing the trip from the
+  timetable was wrong for a third of buses.)
 - Secaucus's `SE` board has the upper level's trains and `TS` the lower's. A cancelled train's `STATUS` is "CANCELLED".
 - Bus boards follow holiday schedules, but only for those three hours.
 
@@ -69,6 +72,12 @@ endorses this; say that data may not be real time.
 
 **Names are in capitals and shorthand.** "30TH ST. PHL.", "MSU", "13B BELLEVILLE BIG TREE GARAGE
 VIA BROAD ST STA-Exac". `feeds.py` turns them into names riders use.
+
+**The timetable keeps trips that advisories have taken out.** `not_running.py` reads three kinds of wording: service
+suspended between two stations for stated hours, lists of trains that won't run on weekdays or weekends, and
+"Bus route 76, the 5:35 PM departure from Hackensack to Newark, will not operate". Those trips are marked, with the
+hours and NJ Transit's own sentence. Any other wording ("until further notice", "nightly") marks nothing, and
+the alert is attached as usual.
 
 **Numbers change with each timetable.** `stop_id`, `route_id` and `trip_id` are renumbered.
 `stop_code` isn't, and it's the number on a bus stop's sign, so tools use that. A train's number

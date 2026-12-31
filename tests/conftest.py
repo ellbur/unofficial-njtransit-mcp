@@ -161,7 +161,7 @@ class FakeNJT:
     """Answers like RailData and BUSDATA. boards and stop_lists are JSON by station and train."""
 
     def __init__(self):
-        self.boards, self.stop_lists, self.vehicles, self.bus_boards = {}, {}, [], {}
+        self.boards, self.stop_lists, self.vehicles, self.bus_boards, self.bus_trips = {}, {}, [], {}, {}
         self.calls: list[tuple[str, dict]] = []
         self.good_token = "t1"
         self.refuse_login = False
@@ -180,6 +180,7 @@ class FakeNJT:
             "getVehicleData": lambda: self.vehicles,
             "getBusDV": lambda: {"message": {"message": ""}, "DVTrip": self.bus_boards.get(form["stop"], [])},
             "getVehicleLocations": lambda: self.vehicles,
+            "getTripStops": lambda: self.bus_trips.get(form["internal_trip_number"], []),
         }[method]()
 
     def count(self, method):

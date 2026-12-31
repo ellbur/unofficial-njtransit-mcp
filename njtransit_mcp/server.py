@@ -46,7 +46,9 @@ Orange counties.
   suburban stations, so check which the rider wants.
 - When a name is ambiguous, tools return candidates: pick from context, or ask.
 - Read status and cancelled on each trip. A cancelled train is listed so the rider knows
-  about it; don't recommend it. Without live data (live_note says so), results are the
+  about it; don't recommend it. suspension on a trip is an alert that stops service on part of the
+  line for some hours: pass on the hours and any replacement bus. runs_only_to is where such a
+  train ends. Without live data (live_note says so), results are the
   timetable plus NJ Transit's alerts: say times are scheduled, not live, and never say that
   a train is on time. live_data_age means the live data is some minutes old: tell the rider, and
   that tracks, delays and gates may have changed since.
@@ -240,7 +242,8 @@ async def bus_departures(stop: Stop, route: Route = None, count: int = 10) -> di
 
 
 async def bus_vehicles(route: str) -> dict:
-    """Where the buses on a route are right now, and the stop each is near. Needs live data."""
+    """Where the buses on a route are right now, where each is going (sign, toward), and the stop
+    it's near. trip_starts is for one waiting to begin its trip. Needs live data."""
     return await _run(buses.vehicles, route)
 
 
@@ -293,6 +296,13 @@ mcp = MCPServer(name="njtransit", title="NJ Transit trains, light rail and buses
 register(mcp)
 
 
+def _prepare_advisories() -> None:
+    try:
+        trains.Overlay(FEEDS.get("rail"), use_live=False)
+    except Exception:
+        log.exception("Advisories couldn't be read ahead; they'll be read when asked for")
+
+
 def _prepare_holidays() -> None:
     try:
         holidays.prepare(FEEDS.get("bus"))
@@ -321,6 +331,7 @@ def main() -> None:
             log.info("%s timetable: %s", kind, FEEDS.get(kind).summary())
         except RuntimeError as e:
             log.warning("%s", e)
+    threading.Thread(target=_prepare_advisories, daemon=True).start()
     threading.Thread(target=_prepare_holidays, daemon=True).start()
     if args.transport == "stdio":
         anyio.run(mcp.run_stdio_async)

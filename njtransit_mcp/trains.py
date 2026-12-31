@@ -16,7 +16,7 @@ from transit_core.gtfs import AmbiguousStation, Journey, Leg, Station, StationNo
 from transit_core.names import normalize
 from transit_core.when import fmt_time, fmt_time_on
 
-from . import alerts, live
+from . import alerts, live, not_running
 from .feeds import FEEDS, LINES, resolve_lines, town_at
 
 RECENT_MIN = 10  # next_trains also lists direct trains that left this recently
@@ -109,6 +109,11 @@ class Overlay:
         self.alerts, self.alerts_note = alerts.current()
         self.train_alerts = alerts.by_train(self.alerts)
         self.use_live = use_live
+        self.off = not_running.NotRunning(feed, self.alerts)
+
+    def not_running(self, *days: date) -> frozenset[str]:
+        """Numbers of trains that NJ Transit has said won't run."""
+        return alerts.cancelled(self.alerts).union(*(self.off.trains(d) for d in days))
 
     def board(self, station: str) -> dict[str, live.LiveTrain] | None:
         """A station's live board by train number; None if there isn't one."""
@@ -142,7 +147,23 @@ class Overlay:
         except LiveDataError:
             return []
 
-    def leg(self, leg: Leg) -> dict:
+    def leg(self, leg: Leg, whole: bool = True) -> dict:
+        """What's known about the part of a train's trip that a rider takes: see _leg. If service on
+        that part is suspended then, it's marked cancelled. For a train just leaving a station, with
+        whole False, only if it can't leave: otherwise suspension says how far it goes."""
+        off = self.off.suspension(leg)
+        d = {} if off and (whole or off[1] == leg.i) else self._leg(leg)
+        if off and not d.get("cancelled"):
+            s, k = off
+            d |= {"suspension": s.text}
+            if whole or k == leg.i:
+                d |= {"_expected": leg.depart, "_expected_arrive": leg.arrive, "cancelled": True,
+                      "status": f"suspended between {s.names[0]} and {s.names[1]} then"}
+            if k != leg.i:
+                d["runs_only_to"] = self.feed.stations[leg.trip.times[k].station].name
+        return d
+
+    def _leg(self, leg: Leg) -> dict:
         """Live fields for a train at its rider's stations: status, track, expected_depart,
         expected_arrive, cancelled, on_live_board; and _expected and _expected_arrive, datetimes, for sorting."""
         d: dict = {"_expected": leg.depart, "_expected_arrive": leg.arrive}
@@ -154,6 +175,8 @@ class Overlay:
             if a.train_status == "cancelled":
                 d["cancelled"] = True
                 return d
+        if n := self.off.trains(leg.day).get(leg.trip.train):
+            return d | {"alert": n.headline, "alert_id": n.id, "status": "not running (NJ Transit alert)", "cancelled": True}
         if not leg.trip.train or not self.is_today(leg):
             return d
         st = leg.trip.times
@@ -242,7 +265,15 @@ def leg_dict(feed, leg: Leg, day: date | None, extra: dict | None = None) -> dic
     return d
 
 
+def _brief(d: dict) -> str:
+    return d["suspension"].partition(" It says: ")[0]  # the rest is beside the summary
+
+
 def _status_text(d: dict) -> str:
+    if "runs_only_to" in d and d.get("cancelled"):
+        return f" NOT RUNNING ALL THE WAY, only to {d['runs_only_to']}: {_brief(d)}"
+    if "suspension" in d and d.get("cancelled"):
+        return f" NOT RUNNING: {_brief(d)}"
     if d.get("cancelled"):
         return " CANCELLED."
     parts = []
@@ -254,7 +285,8 @@ def _status_text(d: dict) -> str:
         parts.append(f"expected to arrive at {d['expected_arrive']}")
     if d.get("track"):
         parts.append(f"track {d['track']}")
-    return f" Live: {', '.join(parts)}." if parts else ""
+    return (f" Live: {', '.join(parts)}." if parts else "") + (
+        f" It runs only to {d['runs_only_to']}: {_brief(d)}" if "runs_only_to" in d else "")
 
 
 def journey_dict(feed, j: Journey, day: date | None, extras: list[dict] | None = None) -> dict:
@@ -444,9 +476,15 @@ def plan(feed, over: Overlay, origin, dest, start, end, limit, cancelled: frozen
     now = when.now()
     if start < now + timedelta(hours=alerts.TRAIN_ALERT_HOURS):  # cancellations are for today only
         cancelled |= alerts.cancelled(over.alerts)
+    cancelled = cancelled.union(*(over.off.trains(d) for d in {start.date(), end.date()}))
+    for _ in range(4):  # around numbered trains on suspended track, too; light rail's are only marked
+        found = feed.journeys(origin, dest, start, end, limit, cancelled)
+        stuck = {g.trip.train for j in found for g in j.legs if g.trip.train and over.off.suspension(g)}
+        if not stuck:
+            break
+        cancelled |= stuck
     if not cancelled:
-        return feed.journeys(origin, dest, start, end, limit)
-    found = feed.journeys(origin, dest, start, end, limit, cancelled)
+        return found
     until = found[-1].depart if len(found) >= limit else end
     missing = [j for j in feed.direct(origin, dest, start, until) if j.legs[0].trip.train in cancelled]
     today = [j for j in missing if over.leg(j.legs[0]).get("cancelled")]
@@ -462,13 +500,14 @@ def cancelled_here(feed, over: Overlay, origin, dest, start, end, trips: list[di
     useful = {dest.name} | {c["at"] for t in trips for c in t.get("changes", [])[:1]}
     out = []
     for g in feed.departures(origin, start, min(end, start + timedelta(hours=6))):
-        if not g.trip.train or g.trip.train in listed or g.trip.train not in alerts.cancelled(over.alerts):
+        if not g.trip.train or g.trip.train in listed or g.trip.train not in over.not_running(g.day):
             continue
         if not useful & {feed.stations[s.station].name for s in g.trip.times[g.i + 1:]}:
             continue
         x = over.leg(g)
         if x.get("cancelled") and x.get("alert"):
-            out.append(x["alert"])
+            out.append(x["alert"] if "alert_id" not in x else
+                       f"{name_train(g)}, the {fmt_time(g.depart)} from {origin.name}, isn't running (alert {x['alert_id']}).")
     return {"other_cancelled_trains": out} if out else {}
 
 
@@ -529,8 +568,8 @@ def next_trains(from_station, to_station, count) -> dict:
     minute = now.replace(second=0, microsecond=0)  # one leaving this minute is still ahead
     earlier = feed.direct(origin, dest, now - LATE_LOOKBACK, minute - timedelta(seconds=1))
     ahead = plan(feed, over, origin, dest, minute, end, count + 3)
-    cancelled = frozenset(g.trip.train for j in ahead for g in j.legs if over.leg(g).get("cancelled"))
-    if cancelled - alerts.cancelled(over.alerts):  # the live board knows of more: plan around them
+    cancelled = frozenset(g.trip.train for j in ahead for g in j.legs if g.trip.train and over.leg(g).get("cancelled"))
+    if cancelled - over.not_running(now.date(), end.date()):  # the live board knows of more: plan around them
         ahead = plan(feed, over, origin, dest, minute, end, count + 3, cancelled)
     gone, coming = [], []
     for j in earlier + ahead:
@@ -612,7 +651,7 @@ def departures(station, count, line, toward) -> dict:
             break
         seen.add(g.trip.train)
         # Without live data, a train whose time has passed has gone.
-        x = over.leg(g)
+        x = over.leg(g, whole=False)
         if x.get("_departed") or x["_expected"] < now - (GRACE if "status" in x else timedelta(0)):
             continue
         d = {}

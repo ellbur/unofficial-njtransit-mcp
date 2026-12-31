@@ -164,24 +164,25 @@ class Api:
             json.dump(d, fh)
         tmp.replace(self.token_file)
 
+    def fetch(self, method: str, **params: str) -> Any:
+        """NJ Transit's answer, asked for now. Tools use call, which shares answers."""
+        token = self._token()
+        r = self._post(method, {"token": token, **params})
+        error = r.get("errorMessage") if isinstance(r, dict) else None
+        if r is None or (error and "token" in error.lower()):
+            r = self._post(method, {"token": self._token(refused=token), **params})
+            error = r.get("errorMessage") if isinstance(r, dict) else None
+        if error:
+            raise LiveDataError(f"NJ Transit's {self.name} data isn't available: {error}")
+        return r
+
     def call(self, method: str, **params: str):
         return self.call_at(method, **params)[0]
 
     def call_at(self, method: str, **params: str) -> tuple[Any, datetime]:
         """(NJ Transit's answer, when it was given, which can be minutes ago)"""
-        def fetch():
-            token = self._token()
-            r = self._post(method, {"token": token, **params})
-            error = r.get("errorMessage") if isinstance(r, dict) else None
-            if r is None or (error and "token" in error.lower()):
-                r = self._post(method, {"token": self._token(refused=token), **params})
-                error = r.get("errorMessage") if isinstance(r, dict) else None
-            if error:
-                raise LiveDataError(f"NJ Transit's {self.name} data isn't available: {error}")
-            return r, when.now()
-
         ttl = BOARD_TTL * QUOTA.stretch(self.name)
-        r, at = self.cache.get(json.dumps([method, params]), fetch, ttl, stale=OLDEST - ttl)
+        r, at = self.cache.get(json.dumps([method, params]), lambda: (self.fetch(method, **params), when.now()), ttl, stale=OLDEST - ttl)
         if (used := _used.get()) is not None:
             used.append(at)
         return r, at
@@ -417,6 +418,17 @@ def bus_board(stop_id: str) -> tuple[list[LiveBus], str | None]:
     message = r.get("message")
     message = message.get("message") if isinstance(message, dict) else message
     return out, _said(message) or None
+
+
+def bus_trip(number: str, due: str) -> list[tuple[str, datetime | None]]:
+    """[(stop number, scheduled time)] for the trip a vehicle is on. It's asked for once a day."""
+    def fetch():
+        r = bus.fetch("getTripStops", internal_trip_number=number, sched_dep_time=due)
+        if not isinstance(r, list):
+            raise LiveDataError("NJ Transit didn't give this bus's trip.")
+        return [(x.get("StopID") or "", parse_time(x.get("SchedDepTime"))) for x in r if isinstance(x, dict)]
+
+    return bus.cache.get(f"trip {number} {due[:10]}", fetch, 12 * 3600) if number else []
 
 
 def bus_positions(lat: float, lon: float, radius_m: float) -> list[dict]:

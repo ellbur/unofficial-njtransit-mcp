@@ -451,6 +451,13 @@ class BusFeed(ServiceCalendar):
         out.sort(key=lambda x: (x[0], self.trips[x[1]].sign))
         return out
 
+    def trips_on(self, day: date, route: str) -> list[int]:
+        """A route's trips that run on a service day."""
+        like = self.runs_like(day)
+        x = like.get(route) if route in like else day
+        on = frozenset([x]) if isinstance(x, str) else self.services_on(x) if x else frozenset()
+        return [i for i, t in enumerate(self.trips) if t.route == route and t.service_id in on]
+
     def rides(self, origin: Corner, dest: Corner, start: datetime, end: datetime, route: str | None = None,
               sign: str | None = None, prefer: int | None = None) -> list[BusRide]:
         """Buses going from origin to dest without a change, leaving in the window. They get
