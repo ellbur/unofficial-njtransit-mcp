@@ -1,6 +1,6 @@
-# NJ Transit MCP
+# Unofficial NJ Transit MCP
 
-This is an MCP server for NJ Transit: trains, light rail and buses.
+This is an unofficial MCP server for NJ Transit: trains, light rail and buses.
 
 It lets a connected AI agent answer questions like:
 
@@ -18,7 +18,7 @@ real time, complete or accurate.
 
 Add this MCP URL as a custom connector. It needs no login:
 
-- https://owenhealy.com/mcp/njtransit
+- https://owenhealy.com/mcp/unofficial-njtransit
 
 ## What it covers
 

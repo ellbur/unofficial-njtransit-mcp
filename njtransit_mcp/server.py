@@ -20,7 +20,7 @@ from .feeds import FEEDS, LINES, resolve_lines
 log = logging.getLogger("njtransit_mcp")
 
 INSTRUCTIONS = """\
-NJ Transit timetables, live status and advisories: commuter trains, light rail (Hudson-Bergen,
+An unofficial server, not run or endorsed by NJ Transit. It has NJ Transit timetables, live status and advisories: commuter trains, light rail (Hudson-Bergen,
 Newark, River Line) and buses, in New Jersey and to New York, Philadelphia and Rockland and
 Orange counties.
 
@@ -290,8 +290,8 @@ def register(server: MCPServer, prefix: str = "") -> None:
         server.add_tool(fn, name=prefix + fn.__name__, annotations=READ_ONLY)
 
 
-mcp = MCPServer(name="njtransit", title="NJ Transit trains, light rail and buses",
-                description="NJ Transit timetables, live status and advisories for trains, light rail and buses.",
+mcp = MCPServer(name="unofficial-njtransit", title="Unofficial NJ Transit: trains, light rail and buses",
+                description="Unofficial. NJ Transit timetables, live status and advisories for trains, light rail and buses.",
                 instructions=INSTRUCTIONS, version="0.1.0")
 register(mcp)
 
