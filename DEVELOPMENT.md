@@ -83,6 +83,17 @@ difference is under 10 minutes, then leaves as late as it can.
 **Cancelled trains.** NJ Transit posts them as alerts ("NJCL train #7253 ... is cancelled"), so they're
 known without a login. Trips are planned around them, and the cancelled train is still listed.
 
+**"After 12:15 AM", asked in the afternoon, means tonight.** So an hour before 4 AM that has passed today is taken
+as the coming night's, and `date_note` says so.
+
+**A board's time for a bus is when it gets to the stop.** At a terminal it then waits for its scheduled time, and may
+drop off the board while it does. So a bus isn't called early there, and one that's missing "may be waiting here already".
+
+**A terminal's lanes are separate stops.** One bus can call at two of them, and is listed once, at the last.
+
+**A zero delay isn't always news.** Boards say 0 for trains hours away that nobody has reported on, so those get "no
+delay reported yet", not "on time".
+
 **Boards drop trains.** A train that's due but not on its station's board is looked up by number, and
 kept, marked `on_live_board: false`, if it hasn't left.
 

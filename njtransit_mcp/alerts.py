@@ -159,6 +159,8 @@ def _load(mode: str) -> list[Alert]:
     # Two stations can share a name (Jersey Avenue): rail's advisories mean the rail one.
     for s in sorted(FEEDS.get("rail").stations.values(), key=lambda s: mode in {LINES[x].mode for x in s.lines}):
         names[normalize(s.name)] = names[normalize(re.sub(r"\s*\(.*", "", s.name))] = s.name
+        if m := re.fullmatch(r"(.+) Penn Station", s.name):
+            names[normalize(f"Penn Station {m.group(1)}")] = s.name
     try:
         return parse(mode, _get(FEED_URL.format(SOURCES[mode])), names)
     except ET.ParseError as e:
@@ -265,6 +267,8 @@ def another_day(a: Alert, day: date) -> bool:
     """Whether an alert is only about other dates: later ones, or a range that's over. One
     date in the past may be when something began."""
     days = headline_days(a)
+    if len(days) == 1 and re.search(r"\b(?:through|until)\b", a.headline, re.I):  # it only says when it ends
+        return days[0] < day
     return bool(days) and (min(days) > day or len(days) > 1 and max(days) < day)
 
 

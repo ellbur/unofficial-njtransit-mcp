@@ -75,8 +75,14 @@ def day_notes(feed, day: date, routes: set[str]) -> dict:
     results where they're known (see holidays.py), and the routes whose times aren't."""
     if warning := outside_warning(feed, day):
         return warning
-    if not holidays.ordinary(feed, day):
-        return {}
+    if not holidays.ordinary(feed, day):  # NJ Transit has put the day in its data
+        h = holidays.on(day)
+        name = h.name if h else holidays.observed(day)
+        if not name:
+            return {}
+        levels = {_LEVELS.get(h.level(r) or "") for r in routes} if h else set()
+        kind = f" ({next(iter(levels))} on these routes)" if len(levels) == 1 and None not in levels else ""
+        return {"holiday_service": f"{name}: buses run holiday service{kind}, and these times are NJ Transit's timetable for that day."}
     out = {}
     unknown = feed.service(day).unknown
     why: dict[str, dict[str, str]] = {}
@@ -264,6 +270,7 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
     try:
         day = when.parse_date(date_)
         after, before = when.parse_clock(depart_after), when.parse_clock(depart_before)
+        day, tonight = when.coming_night(day, after)
         feed = FEEDS.get("bus", day)
         r, sign = feed.resolve_route(route) if route else (None, None)
         origin = _find(feed, from_stop, r)
@@ -287,12 +294,12 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
     max_results = max(1, min(max_results, 80))
     result = {"from": origin.name, **({"to": dest.name} if dest else {"routes": feed.routes_label(origin.routes)}),
               "date": day.isoformat(), "weekday": when.WEEKDAYS[day.weekday()].capitalize(),
-              "window": when.fmt_window(ws, we),
+              "window": when.fmt_window(ws, we), **({"date_note": tonight} if tonight else {}),
               **day_notes(feed, day, {r} if r else (origin.routes & dest.routes if dest else None) or origin.routes)}
     if r and r not in origin.routes:
         result["note"] = f"Route {r} doesn't stop at {origin.name}."
         return result
-    deps = feed.departures(origin, ws, we, r, sign)
+    deps = _once(feed, feed.departures(origin, ws, we, r, sign), feed.stop_numbered(from_stop))
     hidden = feed.service(day).unknown if feed.covers(day) else {}
     hidden = {x: hidden[x] for x in ({r} if r else (origin.routes & dest.routes if dest else None) or origin.routes) if x in hidden}
     if dest is None:
@@ -346,8 +353,31 @@ def schedule(from_stop, to_stop, date_, depart_after, depart_before, route, max_
     return result
 
 
-def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.LiveBus], list[tuple[str, live.LiveBus]], str | None, list[str], set[int]]:
-    """Match NJ Transit's live boards for the stops at corner to timetable departures.
+def _once(feed, deps, number: int | None = None) -> list[tuple[datetime, int, int]]:
+    """Departures with a bus that calls at two stops of a terminal listed once: at the stop the rider
+    named, or the last, which it can't have left before the others."""
+    last: dict[int, tuple] = {}
+    out = []
+    for x in reversed(deps):
+        dt, ti, p = x
+        kept = last.get(ti)
+        if kept and kept[0] - dt < timedelta(minutes=20) and feed.st_stop[p] != feed.st_stop[kept[2]]:
+            if feed.st_stop[p] != number:
+                continue
+            out.remove(kept)
+        last[ti] = x
+        out.append(x)
+    return sorted(out, key=lambda x: x[0])
+
+
+def _holds(feed, ti: int, p: int) -> bool:
+    """Whether a bus waits at this stop for its time: where its trip starts, and terminals."""
+    return p == feed.trip_first[ti] or feed.hub_of(feed.stops[feed.st_stop[p]]) is not None
+
+
+def _live(feed, corner, deps, every, all_stops: bool = False) -> tuple[dict[int, live.LiveBus], list[tuple[str, live.LiveBus]], str | None, list[str], set[int]]:
+    """Match NJ Transit's live boards for the stops at corner to timetable departures: deps are the
+    ones to show, and every has the same buses at the corner's other stops too.
     Returns ({stop-time position: live bus}, [(stop id, bus)] not matched, error, messages,
     the positions that should have been on a board and weren't)."""
     order: list[int] = []
@@ -368,7 +398,7 @@ def _live(feed, corner, deps, all_stops: bool = False) -> tuple[dict[int, live.L
             messages.append(message)
         for b in board:
             best = None
-            for dt, ti, p in deps:
+            for dt, ti, p in every:
                 if feed.st_stop[p] != s or p in matched or b.scheduled is None:
                     continue
                 t = feed.trips[ti]
@@ -400,23 +430,32 @@ def departures(stop, route, count) -> dict:
                     **day_notes(feed, now.date(), {r} if r else corner.routes)}
     if r and r not in corner.routes:
         return result | {"note": f"Route {r} doesn't stop at {corner.name}."}
-    deps = feed.departures(corner, now - LATE_LOOKBACK, now + timedelta(hours=6), r, sign)
+    every = feed.departures(corner, now - LATE_LOOKBACK, now + timedelta(hours=6), r, sign)
+    deps = _once(feed, every, feed.stop_numbered(stop))
     hidden = {x for x in ({r} if r else corner.routes) if x in feed.service(now.date()).unknown}
-    matched, extra, error, messages, missing = _live(feed, corner, deps, bool(hidden)) if deps or hidden else ({}, [], None, [], set())
+    matched, extra, error, messages, missing = _live(feed, corner, deps, every, bool(hidden)) if deps or hidden else ({}, [], None, [], set())
     rows = []
     for dt, ti, p in deps:
         b = matched.get(p)
-        expected = b.expected if b and b.expected else dt
+        expected = b.expected if b and b.expected else None
+        if expected and expected < dt and (not b.vehicle or _holds(feed, ti, p)):
+            # A board's time is when the bus gets there, and it won't leave a terminal before its time.
+            # Without a vehicle it's only a guess from the trip before.
+            expected = dt if b.vehicle else None
+        known, expected = expected is not None, expected or dt
         if expected < now - timedelta(minutes=1):
             continue
         d = bus_dict(feed, ti, p, dt, now.date())
-        if b and b.expected:
-            minutes = round((expected - dt).total_seconds() / 60)
+        if known:
+            minutes = round((expected - dt.replace(second=0)).total_seconds() / 60)
             d["expected"] = fmt_time(expected)
             d["status"] = "on time" if abs(minutes) <= 1 else f"{abs(minutes)} min {'late' if minutes > 0 else 'early'}"
+            if not b.vehicle:
+                d["status"] += ", but that's a guess: no bus is assigned yet"
         else:
             d["status"] = "scheduled" if p not in missing else (
-                "scheduled, but not on the live board: it may have left early or not be running")
+                "scheduled, but not on the live board: it may be waiting here already, or not be running" if _holds(feed, ti, p)
+                else "scheduled, but not on the live board: it may have left early, or not be running")
         if b:
             d |= {k: v for k, v in (("gate", b.gate), ("crowding", b.crowding), ("vehicle", b.vehicle)) if v}
         s = f"Route {d['route']} toward {d['toward']} leaves at {d['depart']}"
@@ -425,8 +464,13 @@ def departures(stop, route, count) -> dict:
         if "gate" in d:
             s += f", gate {d['gate']}"
         rows.append((expected, {"summary": s + ".", **d}))
+    listed = {(d.get("vehicle"), d["route"]) for _, d in rows}
     for stop_id, b in extra:
         leaves = b.expected or b.scheduled
+        if (b.vehicle, b.sign) in listed and b.vehicle or leaves and any(
+                d["route"] == b.sign and normalize(d["toward"]) == normalize(b.toward) and d["board_stop_id"] != stop_id
+                and abs(at - leaves) < timedelta(minutes=5) for at, d in rows):
+            continue  # the same bus at another bay
         if leaves and leaves >= now - timedelta(minutes=1) and (not r or b.route == re.sub(r"(?<=\d)[A-Z]+$", "", r)) and (
                 not sign or b.sign == sign.upper()):
             d = {"route": b.sign, "toward": b.toward, "expected": fmt_time(leaves), "board_stop_id": stop_id,

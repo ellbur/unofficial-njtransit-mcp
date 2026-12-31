@@ -29,7 +29,7 @@ def test_delay_track_and_expected_arrival(njt):
     t = {x["train"]: x for x in t}
     assert t["3833"]["status"] == "12 min late" and t["3833"]["track"] == "7"
     assert t["3833"]["expected_depart"] == "8:22 AM" and t["3833"]["expected_arrive"] == "9:37 AM"
-    assert t["3835"]["status"] == "on time" and "expected_depart" not in t["3835"]
+    assert t["3835"]["status"] == "no delay reported yet" and "expected_depart" not in t["3835"]
 
 
 def test_late_train_missing_from_the_board_is_kept(njt):
@@ -64,10 +64,40 @@ def test_cancelled_by_an_alert_without_a_login(advisories):
 
 
 def test_connection_at_risk(njt):
-    njt.boards["NY"] = [board_item("3833", "8:10", late=15, stops=[stop_row("NP", "Newark Penn", "8:43", "8:28")])]
-    njt.boards["NP"] = [board_item("5123", "8:40", dest="Raritan", line="Raritan Valley")]
-    t = trains.next_trains("NYP", "Raritan", 1)["trips"][0]
+    def trip(late, arrives):
+        live.rail.cache.clear()
+        njt.boards["NY"] = [board_item("3833", "8:10", late=late, stops=[stop_row("NP", "Newark Penn", arrives, "8:28")])]
+        njt.boards["NP"] = [board_item("5123", "8:40", dest="Raritan", line="Raritan Valley")]
+        return trains.next_trains("NYP", "Raritan", 1)["trips"][0]
+
+    t = trip(11, "8:39")
     assert t["changes"][0]["connection_at_risk"] and "may be missed" in t["summary"]
+    t = trip(15, "8:43")
+    assert t["changes"][0]["connection_missed"] and "will probably be missed" in t["summary"]
+    assert t["legs"][0]["expected_arrive"] == "8:43 AM"
+    if "if_missed" in t["changes"][0]:  # never a train that leaves before the rider gets there
+        assert not re.search(r"leaves .* at 8:4[0-4] AM", t["changes"][0]["if_missed"])
+
+
+def test_worse_delay_further_on(njt):
+    njt.boards["NY"] = [board_item("3833", "8:10", late=4, stops=[
+        stop_row("NY", "New York", "8:14", "8:10"), stop_row("TR", "Trenton", "9:48", "9:28")])]
+    t = next(t for t in trains.next_trains("NYP", "Trenton", 1)["trips"] if t["train"] == "3833")
+    assert t["status"] == "4 min late, and expected about 20 min late at Trenton Transit Center"
+
+
+def test_train_leaving_this_minute(monkeypatch):
+    for seconds in (0, 0.5, 40):
+        monkeypatch.setattr(when, "now", lambda: NOW.replace(hour=8, minute=10) + timedelta(seconds=seconds))
+        assert "3833" in [t["train"] for t in trains.next_trains("NYP", "Trenton", 2)["trips"]]
+
+
+def test_after_midnight_means_tonight():
+    r = trains.schedule("NYP", "Trenton", "today", "12:15 AM", None, None, 3)  # asked at 8 AM
+    assert r["date"] == "2026-12-29" and "coming night" in r["date_note"]
+    assert buses.schedule("PABT", None, None, "12:15 AM", None, None, 3)["date"] == "2026-12-29"
+    r = trains.schedule("NYP", "Trenton", "today", "6 AM", None, None, 3)
+    assert r["date"] == "2026-12-28" and "date_note" not in r
 
 
 def test_board_marks_amtrak_and_skips_empty_trains(njt):
@@ -182,6 +212,26 @@ def test_a_bus_nobody_tracks_is_only_scheduled(njt):
     njt.bus_boards["26229"] = [bus_entry("161 PATERSON", "08:10", "08:10:00", "in 10 mins", vehicle="EMPTY", load="N/A", gate="B_3")]
     d = next(d for d in buses.departures("PABT", None, 10)["departures"] if d["route"] == "161")
     assert d["status"] == "scheduled" and "expected" not in d and d["gate"] == "B-3"
+
+
+def test_a_bus_waiting_at_its_first_stop_is_not_early(njt):
+    njt.bus_boards["26229"] = [bus_entry("161 PATERSON", "08:01", "08:10:00", "in 1 mins")]
+    d = next(d for d in buses.departures("PABT", None, 10)["departures"] if d["route"] == "161")
+    assert d["status"] == "on time" and d["expected"] == "8:10 AM"
+    live.bus.cache.clear()  # it's there, so it's off the board, which has later ones
+    njt.bus_boards["26229"] = [bus_entry("199 PATERSON", "09:00", "09:00:00")]
+    d = next(d for d in buses.departures("PABT", None, 10)["departures"] if d["route"] == "161")
+    assert "waiting here already" in d["status"]
+
+
+def test_a_bus_at_two_stops_of_a_terminal_is_listed_once():
+    c = BUS.resolve_stop("PABT")
+    deps = BUS.departures(c, NOW, NOW + timedelta(hours=2))
+    dt, ti, p = deps[0]
+    other = next(q for q in range(len(BUS.st_stop)) if BUS.st_stop[q] != BUS.st_stop[p])
+    twice = [(dt, ti, p), (dt + timedelta(minutes=3), ti, other)]
+    assert buses._once(BUS, twice) == twice[1:]
+    assert buses._once(BUS, twice, BUS.st_stop[p]) == twice[:1]
 
 
 def test_live_bus_around_midnight(njt):

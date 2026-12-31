@@ -102,6 +102,16 @@ def window(day: date, after: dtime | None, before: dtime | None) -> tuple[dateti
     return ws, we
 
 
+def coming_night(day: date, after: dtime | None) -> tuple[date, str | None]:
+    """(day, None), or the next day and a note for the rider, if after is an hour like 12:15 AM that
+    has passed: someone asking in the afternoon about "today after 12:15 AM" means tonight."""
+    current = now()
+    if after is None or day != current.date() or after >= dtime(4, 0) or current.time() < dtime(4, 0):
+        return day, None
+    day += timedelta(days=1)
+    return day, f"{fmt_time(datetime.combine(day, after, TZ))} has passed today, so these are for the coming night, {fmt_when(datetime.combine(day, after, TZ))}."
+
+
 def days_label(days: set[int]) -> str:
     """Weekdays (0 = Monday) as riders say them: "every day", "weekdays (Mon-Fri)", "Sat, Sun"."""
     if not days:

@@ -200,6 +200,11 @@ def parse_time(s: str | None) -> datetime | None:
     return None
 
 
+def minutes_late(text: str | None) -> int:
+    m = re.match(r"(\d+) min late", text or "")
+    return int(m.group(1)) if m else 0
+
+
 def late_text(minutes: int | None) -> str | None:
     if minutes is None:
         return None
@@ -318,10 +323,12 @@ def board(name: str) -> tuple[list[LiveTrain], list[str]]:
             if not number or number[0] == "X":  # not in passenger service
                 continue
             track = (i.get("TRACK") or "").strip()
+            track = "Single" if len(track) > 1 and "Single".startswith(track) else track  # it can be cut to "Si"
             trains[number] = LiveTrain(
                 number, re.sub(r"\s*(?:&#9992|✈|-SEC\b|&nbsp;?).*", "", (i.get("DESTINATION") or "")).strip(),
                 (i.get("LINE") or "").strip(), parse_time(i.get("SCHED_DEP_DATE")), _seconds_late(i.get("SEC_LATE")),
-                _status(i.get("STATUS"), at), _TRACKS.get((code, track), track), (i.get("INLINEMSG") or "").strip(),
+                _status(i.get("STATUS"), at),
+                _TRACKS.get((code, track), "" if track == "Single" else track), (i.get("INLINEMSG") or "").strip(),
                 _stops(i.get("STOPS")))
     return sorted(trains.values(), key=lambda t: t.scheduled or datetime.max.replace(tzinfo=when.TZ)), messages
 
