@@ -18,7 +18,7 @@ real time, complete or accurate.
 
 Add this MCP URL as a custom connector. It needs no login:
 
-- https://njtransit-mcp-60753635813.us-east4.run.app/mcp
+- https://owenhealy.com/mcp/njtransit
 
 ## What it covers
 
