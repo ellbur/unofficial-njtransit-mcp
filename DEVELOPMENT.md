@@ -63,7 +63,8 @@ every request to the two APIs, logins and retries too, and stops at 40,000 in an
 timetables. Before that, as either fills from half to 90%, answers are shared for longer, from 30 seconds up to 5
 minutes, and it takes a week to go back down after the traffic does. If a new answer can't be had at all, one up to
 10 minutes old is used. Whenever live data is over a minute old, `live_data_age` in the result says so. The count is in the data directory, so it survives restarts and covers every server using that
-directory, but not one on another machine: two of those with the same login could go over together.
+directory, but not one on another machine: two of those with the same login could go over together. So the
+deployed server is limited to 35,000 (`deploy.sh`), and one run from this folder by `.mcp.json` to 5,000.
 
 **Terms.** Serve riders from this server and not NJ Transit's; don't imply that NJ Transit runs or
 endorses this; say that data may not be real time.
@@ -150,11 +151,28 @@ Transportation Center and others are grouped (`BusFeed.HUBS`).
 | `NJTRANSIT_USERNAME_FILE`, `NJTRANSIT_PASSWORD_FILE` | | files to read those from |
 | `NJTRANSIT_CREDENTIALS` | `~/.config/njtransit-mcp/credentials.env` | a file with any of those |
 | `NJTRANSIT_DATA_DIR` | `~/.cache/njtransit-mcp` | timetables, tokens and the count of requests |
+| `NJTRANSIT_DAILY_REQUESTS` | 40000 | the most requests to the live APIs in 24 hours |
+| `NJTRANSIT_SHARED_COUNTS` | | a folder for the count of requests, when the data directory is a mounted storage bucket |
 | `NJTRANSIT_GTFS_MAX_AGE_HOURS` | 24 | how often to look for new timetables |
 | `NJTRANSIT_GEOCODER_URL` | OpenStreetMap's Nominatim | another Nominatim server |
 | `MCP_TRANSPORT`, `HOST`, `PORT` | `stdio`, `0.0.0.0`, 8000 | |
 
 `njtransit-mcp --refresh-feeds` downloads new timetables and exits.
+
+## Deployment
+
+`deploy.sh` puts the server on Google Cloud Run, as a public endpoint that scales to zero when idle:
+
+```bash
+PROJECT=my-gcp-project ./deploy.sh
+```
+
+The first time, also set `USERNAME_FILE` and `PASSWORD_FILE` to files with the developer login. It's kept in
+Secret Manager, readable only by the server's own service account, and never in the image or the service's settings.
+
+Timetables, API tokens and request counts are in a private Cloud Storage bucket mounted at `/data`. A Cloud Run job
+looks for new timetables every morning. There's at most one instance, so that all riders share answers. A bucket
+can't hold a database, so each instance writes its count to a file in `/data/requests` (see `transit_core/quota.py`).
 
 ## Tests
 

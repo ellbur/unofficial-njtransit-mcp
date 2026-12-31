@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 import urllib.error
@@ -51,7 +52,11 @@ TOKEN_SECONDS = 23 * 3600
 MAX_LOGINS_PER_DAY = 6  # of the 10 allowed
 # NJ Transit's documents give several limits, and this is the lowest. The rail API's manual has the
 # same for it alone, so trains stop a little sooner.
-QUOTA = DailyQuota(DATA_DIR / "requests.sqlite", 40_000, {"train": 36_000})
+PER_DAY = int(os.environ.get("NJTRANSIT_DAILY_REQUESTS", "40000"))  # less, if servers elsewhere use the same login
+# Set where DATA_DIR is a storage bucket, which can't hold a database: a folder in it for the counts.
+_COUNTS = os.environ.get("NJTRANSIT_SHARED_COUNTS")
+QUOTA = DailyQuota((Path(tempfile.mkdtemp(prefix="njtransit-")) if _COUNTS else DATA_DIR) / "requests.sqlite",
+                   PER_DAY, {"train": PER_DAY * 9 // 10}, Path(_COUNTS) if _COUNTS else None)
 
 
 class NoLogin(LiveDataError):
@@ -106,6 +111,7 @@ class Api:
         self.cache = SharedCache(max_per_minute, name)
         self.token_file = DATA_DIR / f"{name}-token.json"
         self._lock = threading.Lock()
+        self._saved: dict = {}
 
     def _post(self, method: str, fields: dict[str, str]):
         QUOTA.take(self.name)
@@ -135,12 +141,15 @@ class Api:
         if login is None:
             raise NoLogin()
         with self._lock:
+            if (s := self._saved).get("user") == login[0] and s["token"] != refused and time.time() - s["at"] < TOKEN_SECONDS:
+                return s["token"]
             try:
                 saved = json.loads(self.token_file.read_text())
             except (OSError, ValueError):
                 saved = {}
             now = time.time()
             if saved.get("user") == login[0] and saved.get("token") not in (None, refused) and now - saved["at"] < TOKEN_SECONDS:
+                self._saved = saved
                 return saved["token"]
             logins = [t for t in saved.get("logins", []) if now - t < 24 * 3600] if saved.get("user") == login[0] else []
             if len(logins) >= MAX_LOGINS_PER_DAY:
@@ -153,7 +162,8 @@ class Api:
             if not token or str(r.get("Authenticated")).lower() != "true":
                 why = r.get("errorMessage") if isinstance(r, dict) else None
                 raise LiveDataError(f"NJ Transit refused this server's {self.name} login" + (f": {why}" if why else "."))
-            self._save(saved | {"token": token, "at": now})
+            self._saved = saved | {"token": token, "at": now}
+            self._save(self._saved)
             return token
 
     def _save(self, d: dict) -> None:

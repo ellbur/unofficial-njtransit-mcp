@@ -129,6 +129,7 @@ def offline(monkeypatch, tmp_path):
     for api in (live.rail, live.bus):
         api.cache.clear()
         monkeypatch.setattr(api, "token_file", tmp_path / f"{api.name}.json")
+        monkeypatch.setattr(api, "_saved", {})
     monkeypatch.setattr(live.QUOTA, "path", tmp_path / "requests.sqlite")
     alerts.cache.clear()
     BUS._service.clear()

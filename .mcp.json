@@ -2,7 +2,8 @@
   "mcpServers": {
     "njtransit": {
       "command": "uv",
-      "args": ["run", "--project", "${CLAUDE_PROJECT_DIR:-.}", "njtransit-mcp"]
+      "args": ["run", "--project", "${CLAUDE_PROJECT_DIR:-.}", "njtransit-mcp"],
+      "env": { "NJTRANSIT_DAILY_REQUESTS": "5000" }
     }
   }
 }

@@ -14,6 +14,12 @@ It's an unofficial project. The data was obtained from NJ Transit and is stored 
 from this project's own server; NJ Transit doesn't run, license or endorse it. It may not be
 real time, complete or accurate.
 
+## Use it
+
+Add this MCP URL as a custom connector. It needs no login:
+
+- https://njtransit-mcp-60753635813.us-east4.run.app/mcp
+
 ## What it covers
 
 - **Trains and light rail:** timetables for any date NJ Transit has published, with changes
