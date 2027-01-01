@@ -1,4 +1,4 @@
-"""Trips in the timetable that NJ Transit's advisories say won't run.
+"""Trips in the timetable that NJ Transit's advisories say won't run, or will run at other times.
 
 An advisory's wording is only used where it can be read exactly: a suspension needs two stations on
 its line, and a day and times. Anything else ("until further notice", "nightly") is left for the
@@ -109,6 +109,48 @@ def read_suspensions(feed, alert_id: str, lines: frozenset[str], headline: str, 
     return out
 
 
+_MINUTES = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)[ -]minutes? (?:later|earlier)"
+_RETIMED = re.compile(rf"\b{_MINUTES}\b|\b(?:later|earlier) than (?:usual|normal|scheduled|the regular)", re.I)
+_REROUTED = re.compile(r"\bservice will operate between .+? and |\bcustomers travell?ing .+?\b(?:change trains|connect|transfer)\b", re.I)
+
+
+@dataclass(frozen=True)
+class Retiming:
+    """Trains that will run at other times than the timetable's, in the notice's own words. They aren't
+    worked out: "up to 25 minutes later", with exceptions, doesn't give a time to tell anyone."""
+    alert_id: str
+    lines: frozenset[str]
+    trains: frozenset[str]  # only these, if any
+    start: datetime
+    end: datetime
+    said: str
+    rerouted: bool
+
+
+def read_retimings(alert_id: str, lines: frozenset[str], headline: str, text: str, near: date) -> list[Retiming]:
+    """What a notice with dates says about trains running earlier or later. Parts of a notice are about
+    the line they, or the closest part before, name."""
+    days = [d for s in re.findall(_DATE, headline) if (d := _date(s, near))]
+    m = _SPAN.search(text)
+    span = _span(m, days[0] if len(days) == 1 else None, near) if m and not _REPEATS.search(text[max(0, m.start() - 80):m.end() + 80]) else None
+    if not span:
+        if not days:
+            return []
+        span = when.service_dt(min(days), 0), when.service_dt(max(days) + timedelta(days=1), 0)
+    out, about = [], lines
+    for paragraph in text.split("\n"):
+        for s in re.split(r"(?<=[a-z\d)M]\.) +(?=[A-Z])|(?<=[a-z)]:)\s*(?=[A-Z])", paragraph):
+            about = frozenset(alerts._lines_named(s)) & lines or about
+            rerouted = bool(_REROUTED.search(s))
+            if not (_RETIMED.search(s) or rerouted):
+                continue
+            # "Train 9145 operates 11 minutes earlier", "trains will operate on their normal schedules except for Train 6909".
+            one = not re.search(r"\btrains\b(?! from| at)", s, re.I) or re.search(r"\bnormal (?:\w+ )?schedule", s, re.I)
+            only = frozenset(re.findall(r"\bTrain #?(\d{2,4})\b", s)) if one and not rerouted else frozenset()
+            out.append(Retiming(alert_id, about, only, *span, s.strip().rstrip(":.") + ".", rerouted))
+    return out
+
+
 def read_trains(text: str) -> dict[str, str]:
     """{train number: "weekday" or "weekend"} for a list of trains that won't run: "On weekends, the
     following trains will not operate:", then "Train #2121 (5:13 PM departure from Hoboken)"."""
@@ -125,13 +167,14 @@ def read_trains(text: str) -> dict[str, str]:
 
 
 @lru_cache(maxsize=8)
-def _read(feed, notices: tuple, near: date) -> tuple[list[Suspension], dict[str, tuple[str, alerts.Alert]]]:
-    spans, trains = [], {}
+def _read(feed, notices: tuple, near: date) -> tuple[list[Suspension], dict[str, tuple[str, str]], list[Retiming]]:
+    spans, trains, retimed = [], {}, []
     for alert_id, lines, headline, text in notices:
         if lines:
             spans += read_suspensions(feed, alert_id, lines, headline, text, near)
             trains |= {n: (scope, alert_id) for n, scope in read_trains(text).items()}
-    return spans, trains
+            retimed += read_retimings(alert_id, lines, headline, text, near)
+    return spans, trains, retimed
 
 
 class NotRunning:
@@ -142,13 +185,19 @@ class NotRunning:
         with ThreadPoolExecutor(6) as pool:  # each notice's page is kept for six hours
             texts = list(pool.map(lambda a: alerts.details(a) or "", about))
         self.by_id = {a.id: a for a in about}
-        self.spans, self._trains = _read(feed, tuple((a.id, frozenset(a.lines), a.headline, t) for a, t in zip(about, texts)),
+        self.spans, self._trains, self._retimed = _read(feed, tuple((a.id, frozenset(a.lines), a.headline, t) for a, t in zip(about, texts)),
                                          when.now().date())
 
     def trains(self, day: date) -> dict[str, alerts.Alert]:
         """{number: the notice} for trains that don't run on day."""
         kind = "weekend" if day.weekday() >= 5 else "weekday"
         return {n: self.by_id[i] for n, (scope, i) in self._trains.items() if scope == kind}
+
+    def retimed(self, leg) -> list[Retiming]:
+        """What notices say about a train running at another time, or another way, when it takes leg."""
+        found = [r for r in self._retimed if leg.trip.line in r.lines and r.start <= leg.depart < r.end
+                 and (not r.trains or leg.trip.train in r.trains)]
+        return found if any(_RETIMED.search(r.said) for r in found) else []
 
     def suspension(self, leg) -> tuple[Suspension, int] | None:
         """(a suspension on a train's way from leg.i to leg.j, the position it can't get past)."""

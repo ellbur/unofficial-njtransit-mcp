@@ -59,7 +59,7 @@ Orange counties.
   schedules, closures, buses replacing trains), get its text: service_alerts(alert_id=...).
 - Bus stops are corners, in either order ("Main St at Broad St, Paterson"), terminals, or the
   number on the stop's sign. The same corner exists in many towns, so include the town.
-  A to_stop can be a whole town. On holidays, holiday_service in bus results says which
+  from_stop and to_stop in bus_schedule can be a whole town. On holidays, holiday_service in bus results says which
   kind of schedule the times follow: mention it. Times marked estimated are between a special
   timetable's main stops: say they're approximate. Pass on a warning. Routes in
   times_not_known are left out because their times that day aren't known: say so, give the link,
@@ -67,6 +67,14 @@ Orange counties.
   stop a short walk from where the rider asked.
   board_stop_id is the number on the sign of the stop the bus leaves from; board_stop_where is
   the side of the street, worked out from how the buses run. If it's missing, you can't tell.
+- When a rider names where they're going, or just a direction ("the next bus toward Newark"), pass
+  it to bus_departures as toward. "To Ridgewood" means a bus that gets there: goes_there. "Toward
+  Newark" may only mean the direction, and a bus that ends short of it may serve the rider just as
+  well: don't tell them not to take it, say where it ends. If they say where they get off, pass
+  that place instead.
+- Trips marked times_differ have ordinary times for a day when NJ Transit says trains run
+  at others: lead with times_changed, call the times listed the usual ones, and don't give a
+  connection planned from them.
 - Bus routes have branches with a letter: bus 163T is a kind of 163, and may not go everywhere
   the 163 does. Bus tools find direct buses only; plan a change as two trips through a stop
   both routes serve (Port Authority, Newark Penn Station, Journal Square...).
@@ -224,26 +232,36 @@ async def bus_schedule(
     date: Day = "today", depart_after: After = None, depart_before: Before = None, route: Route = None,
     max_results: int = 15,
 ) -> dict:
-    """Direct buses from one stop to another on a given day, from the published timetable; or,
+    """Direct buses from one stop or town to another on a given day, from the published timetable; or,
     without to_stop, every bus leaving from_stop, with by_route counting them.
 
-    route also picks the right stop when a name is ambiguous. If no bus runs in the window,
+    This has no live times. For "the next bus", use bus_departures with toward: a late bus may
+    still be coming. route also picks the right stop when a name is ambiguous. If no bus runs in the window,
     next_trip or later_service says when one does. Without a direct bus, it lists the routes at
-    each end: it doesn't plan changes. For the next buses with live times, use bus_departures.
+    each end: it doesn't plan changes.
     """
     return await _run(buses.schedule, from_stop, to_stop, date, depart_after, depart_before, route, max_results)
 
 
-async def bus_departures(stop: Stop, route: Route = None, count: int = 10) -> dict:
+async def bus_departures(
+    stop: Stop, route: Route = None, count: int = 10,
+    toward: Annotated[str | None, Field(description='Where the rider gets off: a town, terminal or corner. If they only name a direction ("toward Newark"), pass that; but if they also say where they get off ("toward Ridgewood, I live in Hackensack"), pass the place they get off.')] = None,
+) -> dict:
     """The next buses from a stop or terminal, live where NJ Transit reports them: expected
     times, gates (at Port Authority) and how full the bus is. status "scheduled" is the
-    timetable's time; live_note says when there's no live data at all."""
-    return await _run(buses.departures, stop, route, count)
+    timetable's time; live_note says when there's no live data at all.
+
+    With toward, each bus says whether it goes there (goes_there, with its arrival), and ones
+    that head that way without reaching it are kept and say where they stop short. Without it,
+    nothing says which buses reach the rider's place: branches of one route often differ.
+    """
+    return await _run(buses.departures, stop, route, count, toward)
 
 
 async def bus_vehicles(route: str) -> dict:
     """Where the buses on a route are right now, where each is going (sign, toward), and the stop
-    it's near. trip_starts is for one waiting to begin its trip. Needs live data."""
+    it's near. not_on_a_trip_yet has buses that haven't begun their next trip: they aren't
+    heading there yet. Needs live data."""
     return await _run(buses.vehicles, route)
 
 

@@ -346,6 +346,42 @@ class BusFeed(ServiceCalendar):
                       sum(self.stops[i]["lon"] for i in stops) / len(stops), stops,
                       {r for i in stops for r in self.stops[i]["routes"].split()})
 
+    def is_town(self, corner: Corner) -> bool:
+        return corner.stop_id.startswith(TOWN)
+
+    def main_corners(self, town: str, limit: int = 8) -> list[Corner]:
+        """A town's corners and terminals with the most buses, most first."""
+        found = {self.corner_of[i] for i in self.town_corner(town).stops}
+        return sorted((self.corners[k] for k in found), key=self.buses_at, reverse=True)[:limit]
+
+    def buses_at(self, corner: Corner) -> int:
+        """How many buses the timetable has at a corner, to compare it with others."""
+        return sum(len(self.positions(s)) for s in corner.stops)
+
+    def rides_from_town(self, town: str, dest: Corner, start: datetime, end: datetime, route: str | None = None,
+                        sign: str | None = None, prefer: int | None = None) -> list[BusRide]:
+        """Buses from anywhere in a town to dest, each boarded at the busiest of its stops there."""
+        busy: dict[int, int] = {}
+        best: dict[tuple[int, date], tuple[int, BusRide]] = {}
+        here = self.town_corner(town)
+        for dt, ti, p in self.departures(here, start, end, route, sign):
+            k = self.corner_of[self.st_stop[p]]
+            if k not in busy:
+                busy[k] = self.buses_at(self.corners[k])
+            key = (ti, (dt - timedelta(seconds=self.st_time[p])).date())
+            if key not in best or busy[k] > best[key][0]:
+                best[key] = (busy[k], BusRide(ti, p, p, dt, dt))
+        out = []
+        town_stops, there = set(here.stops), set(dest.stops)
+        for _, r in best.values():
+            last = self.trip_first[r.trip] + self.trip_count[r.trip]
+            stops = [q for q in range(r.board + 1, last) if self.st_stop[q] in there and not self.st_flags[q] & NO_DROPOFF]
+            if not stops or self.st_stop[stops[0]] in town_stops:
+                continue
+            q = next((q for q in stops if self.st_stop[q] == prefer), stops[0])
+            out.append(BusRide(r.trip, r.board, q, r.depart, r.depart + timedelta(seconds=self.st_time[q] - self.st_time[r.board])))
+        return sorted(out, key=lambda r: r.depart)
+
     def search_stops(self, query: str, route: str | None = None, limit: int = 10) -> list[Corner]:
         try:
             first = [self.resolve_stop(query, route)]

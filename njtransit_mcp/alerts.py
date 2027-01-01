@@ -38,6 +38,13 @@ TIMEOUT = 15
 cache = SharedCache(60, "advisory")
 
 
+# "... will be cancelled at Newark Broad Street due to ...": the train runs as far as there.
+_STOP_WORDS = r"(?=,|;|\.|$| due\b| because\b| and\b| instead\b| today\b| as\b)"
+_PARTLY = [("to", re.compile(rf"\b(?:cancell?ed|terminat(?:e|es|ed|ing)|end(?:s|ing)?(?: its (?:trip|run))?) (?:at|in) (?!\d)(.+?){_STOP_WORDS}", re.I)),
+           ("from", re.compile(rf"\b(?:originat(?:e|es|ed|ing)|begin(?:s|ning)? its (?:trip|run)) (?:at|in|from) (.+?){_STOP_WORDS}", re.I))]
+_BETWEEN = re.compile(rf"\bcancell?ed between (.+?) and (.+?){_STOP_WORDS}", re.I)
+
+
 @dataclass
 class Alert:
     id: str
@@ -60,10 +67,23 @@ class Alert:
         """What a one-train alert says happened: "cancelled", "up to 15 min late"."""
         if not self.train:
             return None
+        if part := self.partly:
+            return {"to": "cancelled from {} on", "from": "cancelled before {}",
+                    "between": "cancelled between {} and {}"}[part[0]].format(*part[1:])
         if re.search(r"\bcancel", self.headline, re.I):
             return "cancelled"
         m = re.search(r"\b(?:up to )?\d+(?:-\d+)? min(?:ute)?s?\.?\s+late\b", self.headline, re.I)
         return m.group(0).replace(".", "") if m else "see alert"
+
+    @property
+    def partly(self) -> tuple[str, ...] | None:
+        """For a train that runs only part of its way, ("to", the station it's cancelled at),
+        ("from", the one it begins at) or ("between", two stations), as the alert names them."""
+        if not self.train:
+            return None
+        if m := _BETWEEN.search(self.headline):
+            return ("between", *m.groups())
+        return next(((kind, m.group(1)) for kind, pat in _PARTLY if (m := pat.search(self.headline))), None)
 
     def to_dict(self) -> dict:
         d = {"id": self.id, "mode": self.mode, "headline": self.headline}
@@ -220,7 +240,7 @@ def page_text(page: str) -> str | None:
 
 
 def cancelled(alerts: list[Alert]) -> frozenset[str]:
-    """Numbers of trains NJ Transit says are cancelled today."""
+    """Numbers of trains NJ Transit says are cancelled today, all the way."""
     return frozenset(t for t, a in by_train(alerts).items() if a.train_status == "cancelled")
 
 

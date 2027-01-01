@@ -90,3 +90,53 @@ def test_cancelled_bus(advisories):
     assert bus_off(advisories, "8:55 AM arrival into Paterson") == ["8:10 AM"]
     assert bus_off(advisories, "8:41 AM departure from Port Authority Bus Terminal to Paterson") == []  # no such bus
     assert bus_off(advisories, "8:20 AM departure from Paterson to New York") == []  # the other way
+
+
+def one_train(advisories, text):
+    advisories("rail", [(text, "Dec 28, 2026 07:30:00 AM", "x")])
+
+
+@pytest.mark.parametrize("words", ["will be cancelled at Rahway due to mechanical issues", "will terminate at Rahway Station due to a signal issue",
+                                   "is cancelled between Rahway and Trenton due to a mechanical issue"])
+def test_a_partly_cancelled_train(advisories, words):
+    one_train(advisories, f"NEC train #3833, the 8:10 AM departure from PSNY, the 9:28 AM arrival into Trenton, {words}. Please take train #3835.")
+    r = trains.schedule("NYP", "Trenton", "today", "8am", None, None, 5)
+    t = next(t for t in r["trips"] if t["train"] == "3833")
+    assert t["cancelled"] and t["runs_only_to"] == "Rahway" and "NOT RUNNING ALL THE WAY, only to Rahway" in t["summary"] and "#3835" in t["summary"]
+    # It's still a good train as far as Rahway.
+    t = next(t for t in trains.schedule("NYP", "Rahway", "today", "8am", None, None, 5)["trips"] if t["train"] == "3833")
+    assert "cancelled" not in t and "CANCELLED" not in t["summary"]
+    d = {x["train"]: x for x in trains.departures("NYP", 10, None, None)["departures"]}["3833"]
+    assert d["runs_only_to"] == "Rahway" and "cancelled" not in d
+    assert trains.train_status("3833")["runs_only_between"] == ["New York Penn Station", "Rahway"]
+
+
+def test_a_train_that_begins_late_in_its_way(advisories):
+    one_train(advisories, "NEC train #3833, the 8:10 AM departure from PSNY, will originate at Newark Penn Station due to a mechanical issue.")
+    t = next(t for t in trains.schedule("NYP", "Trenton", "today", "8am", None, None, 5)["trips"] if t["train"] == "3833")
+    assert t["cancelled"] and t["runs_only_from"] == "Newark Penn Station"
+    t = next(t for t in trains.schedule("Newark Penn", "Trenton", "today", "8am", None, None, 5)["trips"] if t["train"] == "3833")
+    assert "cancelled" not in t
+
+
+def test_cancelled_at_a_place_not_on_its_line(advisories):
+    one_train(advisories, "NEC train #3833, the 8:10 AM departure from PSNY, will be cancelled at Hoboken due to a mechanical issue.")
+    t = next(t for t in trains.schedule("NYP", "Trenton", "today", "8am", None, None, 5)["trips"] if t["train"] == "3833")
+    assert t["cancelled"] and "at least in part" in t["status"]
+
+
+def test_times_an_alert_changes(advisories):
+    notice(advisories, "Northeast Corridor: Service Changes – Tuesday, December 29, 2026",
+           "From 5:00 AM Tuesday, December 29 until 3:00 AM Wednesday, December 30, crews will work.<br/>"
+           "Northeast Corridor trains departing New York will operate 23 minutes later than usual.<br/>"
+           "Raritan Valley Line trains will operate on their normal schedules except for Train 5123, which will depart six minutes later.")
+    r = trains.schedule("NYP", "Trenton", "tomorrow", "8am", None, None, 2)
+    assert all(t["times_differ"] and t["summary"].startswith("USUAL TIMES, NOT THAT DAY'S") for t in r["trips"])
+    assert [c["nj_transit_says"] for c in r["times_changed"]] == ["Northeast Corridor trains departing New York will operate 23 minutes later than usual."]
+    for r in (trains.schedule("NYP", "Trenton", "today", "8am", None, None, 2), trains.schedule("NYP", "Long Branch", "tomorrow", "8am", None, None, 2)):
+        assert r["trips"] and "times_changed" not in r and not any("times_differ" in t for t in r["trips"])
+
+
+def test_latest_train_that_arrives_in_time():
+    r = trains.schedule("NYP", "Trenton", "today", None, None, "9:30 AM", 5)
+    assert "3833" in r["latest_in_time"] and r["trips"][-1]["train"] == "3833"

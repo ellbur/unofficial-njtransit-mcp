@@ -110,6 +110,7 @@ class Overlay:
         self.train_alerts = alerts.by_train(self.alerts)
         self.use_live = use_live
         self.off = not_running.NotRunning(feed, self.alerts)
+        self.retimed: dict[str, list[str]] = {}  # {alert id: what it says about trains in this answer}
 
     def not_running(self, *days: date) -> frozenset[str]:
         """Numbers of trains that NJ Transit has said won't run."""
@@ -152,7 +153,7 @@ class Overlay:
         that part is suspended then, it's marked cancelled. For a train just leaving a station, with
         whole False, only if it can't leave: otherwise suspension says how far it goes."""
         off = self.off.suspension(leg)
-        d = {} if off and (whole or off[1] == leg.i) else self._leg(leg)
+        d = {} if off and (whole or off[1] == leg.i) else self._leg(leg, whole)
         if off and not d.get("cancelled"):
             s, k = off
             d |= {"suspension": s.text}
@@ -161,16 +162,61 @@ class Overlay:
                       "status": f"suspended between {s.names[0]} and {s.names[1]} then"}
             if k != leg.i:
                 d["runs_only_to"] = self.feed.stations[leg.trip.times[k].station].name
+        if changed := self.off.retimed(leg):
+            d["times_differ"] = True
+            for r in changed:
+                if r.said not in (said := self.retimed.setdefault(r.alert_id, [])):
+                    said.append(r.said)
+            if off and any(r.rerouted and r.alert_id == off[0].alert_id for r in changed):  # it goes on, but another way
+                d.pop("runs_only_to", None)
+                d["rerouted"] = True
         return d
 
-    def _leg(self, leg: Leg) -> dict:
+    def part(self, leg: Leg) -> tuple[int, int] | None:
+        """The positions of the first and last stations a partly cancelled train runs between."""
+        a = self.alert(leg)
+        if not a or not a.partly:
+            return None
+        kind, *said = a.partly
+        where = [not_running._station(self.feed, frozenset({leg.trip.line}), s) for s in said]
+        at = {t.station: k for k, t in enumerate(leg.trip.times)}
+        where = [at.get(s.stop_id) if s else None for s in where]
+        end = len(leg.trip.times) - 1
+        if None in where:
+            return None
+        if kind == "between":
+            lo, hi = sorted(where)
+            kind, where = ("from", [hi]) if lo == 0 and hi < end else ("to", [lo])
+        lo, hi = (0, where[0]) if kind == "to" else (where[0], end)
+        return (lo, hi) if lo < hi and (lo, hi) != (0, end) else None
+
+    def stuck(self, leg: Leg) -> bool:
+        """Whether a train can't take a rider this far, though it isn't cancelled all the way."""
+        if self.off.suspension(leg):
+            return True
+        a, part = self.alert(leg), self.part(leg)
+        return bool(part and (leg.i < part[0] or leg.j > part[1]) or not part and a and a.partly and "cancel" in a.headline.lower())
+
+    def _leg(self, leg: Leg, whole: bool = True) -> dict:
         """Live fields for a train at its rider's stations: status, track, expected_depart,
         expected_arrive, cancelled, on_live_board; and _expected and _expected_arrive, datetimes, for sorting."""
         d: dict = {"_expected": leg.depart, "_expected_arrive": leg.arrive}
         a = self.alert(leg)
         if a:
             d["alert"] = a.headline
-            if a.train_status != "see alert":
+            part, name = self.part(leg), lambda k: self.feed.stations[leg.trip.times[k].station].name
+            if part:
+                lo, hi = part
+                if leg.i < lo:
+                    return d | {"status": f"begins at {name(lo)} (NJ Transit alert)", "runs_only_from": name(lo), "cancelled": True}
+                if leg.j > hi:
+                    d |= {"status": f"cancelled from {name(hi)} on (NJ Transit alert)", "runs_only_to": name(hi)}
+                    if whole or leg.i >= hi:
+                        return d | {"cancelled": True}
+            elif a.partly:
+                if "cancel" in a.headline.lower():
+                    return d | {"status": "cancelled, at least in part (NJ Transit alert)", "cancelled": True}
+            elif a.train_status != "see alert":
                 d["status"] = a.train_status + " (NJ Transit alert)"
             if a.train_status == "cancelled":
                 d["cancelled"] = True
@@ -234,6 +280,10 @@ class Overlay:
         out: dict = {}
         if self.error:
             out["live_note"] = self.error
+        if self.retimed:
+            out["times_changed"] = [{"alert_id": i, "nj_transit_says": " ".join(said)} for i, said in self.retimed.items()]
+            out["times_changed_note"] = ("Trips marked times_differ have the ordinary timetable's times, and NJ Transit says trains will run at "
+                                         "other times then. Tell the rider so, with what it says, before giving any of these times.")
         if self.messages:
             out["station_messages"] = self.messages[:8]
         if self.alerts_note:
@@ -266,10 +316,17 @@ def leg_dict(feed, leg: Leg, day: date | None, extra: dict | None = None) -> dic
 
 
 def _brief(d: dict) -> str:
-    return d["suspension"].partition(" It says: ")[0]  # the rest is beside the summary
+    return d["suspension"].partition(" It says: ")[0] if "suspension" in d else d["alert"]  # the rest is beside the summary
+
+
+_USUAL = "USUAL TIMES, NOT THAT DAY'S (see times_changed): "
 
 
 def _status_text(d: dict) -> str:
+    if d.get("rerouted") and d.get("cancelled"):
+        return f" DOESN'T MAKE THIS TRIP THEN: {_brief(d)} It runs another way: see times_changed."
+    if "runs_only_from" in d:
+        return f" NOT RUNNING HERE, only from {d['runs_only_from']} on: {_brief(d)}"
     if "runs_only_to" in d and d.get("cancelled"):
         return f" NOT RUNNING ALL THE WAY, only to {d['runs_only_to']}: {_brief(d)}"
     if "suspension" in d and d.get("cancelled"):
@@ -299,7 +356,7 @@ def journey_dict(feed, j: Journey, day: date | None, extras: list[dict] | None =
         d = legs[0]
         s = (f"{name_train(j.legs[0])} (final stop {d['final_stop']}) leaves {d['board_at']} at {d['depart']}, "
              f"arrives at {d['get_off_at']} at {d['arrive']}.")
-        return {"summary": s + _status_text(d), **d}
+        return {"summary": (_USUAL if d.get("times_differ") else "") + s + _status_text(d), **d}
     s = ""
     changes = []
     known = alerts.current()[0] if j.depart < when.now() + timedelta(hours=alerts.TRAIN_ALERT_HOURS) else []
@@ -350,6 +407,12 @@ def journey_dict(feed, j: Journey, day: date | None, extras: list[dict] | None =
         sure = "connection_missed" in risky
         out["summary"] += f" With the current delay, the change at {risky['at']} {'will probably' if sure else 'may'} be missed" + (
             f": {risky['if_missed']}." if "if_missed" in risky else ".")
+    elif any(d.get("times_differ") for d in legs):
+        out["summary"] = _USUAL + out["summary"] + (" The change is planned from those times, so it won't work as shown, and that day's "
+                                                    "trains may run through without it.")
+        for c in changes:
+            c.pop("tight", None), c.pop("if_missed", None)
+            c["not_as_shown"] = True
     elif tight_ones := [c for c in changes if c.get("tight")]:
         c = tight_ones[0]
         out["summary"] += f" The change at {c['at']} is tight" + (f": if it's missed, {c['if_missed']}." if "if_missed" in c else ".")
@@ -461,7 +524,11 @@ def schedule(from_station, to_station, date_, depart_after, depart_before, arriv
         kept = found[:max_results]
         if len(found) > max_results:
             result["more_available"] = True
-    result["trips"] = [journey_dict(feed, j, day, [over.leg(g) for g in j.legs]) for j in kept]
+    trips = [journey_dict(feed, j, day, [over.leg(g) for g in j.legs]) for j in kept]
+    if deadline and (good := [t for t in trips if not t.get("cancelled")]):
+        result["latest_in_time"] = good[-1]["summary"]
+        result["trips_order"] = "Earliest first. The last is the latest that arrives in time."
+    result["trips"] = trips
     if not kept:
         result |= _nothing(feed, origin, dest, ws, we, day, max_results)
     result |= cancelled_here(feed, over, origin, dest, ws, we, result["trips"])
@@ -479,7 +546,7 @@ def plan(feed, over: Overlay, origin, dest, start, end, limit, cancelled: frozen
     cancelled = cancelled.union(*(over.off.trains(d) for d in {start.date(), end.date()}))
     for _ in range(4):  # around numbered trains on suspended track, too; light rail's are only marked
         found = feed.journeys(origin, dest, start, end, limit, cancelled)
-        stuck = {g.trip.train for j in found for g in j.legs if g.trip.train and over.off.suspension(g)}
+        stuck = {g.trip.train for j in found for g in j.legs if g.trip.train and over.stuck(g)}
         if not stuck:
             break
         cancelled |= stuck
@@ -659,7 +726,7 @@ def departures(station, count, line, toward) -> dict:
             d["train"] = g.trip.train
         d |= {"line": LINES[g.trip.line].name, "final_stop": g.trip.toward, "depart": fmt_time_on(g.depart, now.date())}
         d |= {k: v for k, v in x.items() if k[0] != "_" and k != "expected_arrive"}
-        rows.append((x["_expected"], {"summary": f"{name_train(g)} to {g.trip.toward} leaves at {d['depart']}."
+        rows.append((x["_expected"], {"summary": (_USUAL if d.get("times_differ") else "") + f"{name_train(g)} to {g.trip.toward} leaves at {d['depart']}."
                                       + _status_text(d), **d}))
     if not (lines or via):
         for t in (over.boards.get(st.stop_id) or {}).values():
@@ -716,6 +783,9 @@ def train_status(number: str) -> dict:
     if a:
         out["alert"] = a.headline
         out["status"] = a.train_status
+        if trip and (part := Overlay(feed, use_live=False).part(Leg(trip, day, 0, len(trip.times) - 1))):
+            served = [feed.stations[t.station].name for t in trip.times[part[0]:part[1] + 1]]
+            out["runs_only_between"] = [served[0], served[-1]]
     stops, pos = [], None
     try:
         stops = live.train_stops(n)
@@ -737,8 +807,11 @@ def train_status(number: str) -> dict:
         def said(s):  # "OnTime" stays on one that's expected late, and "BOARDING" on one it has left
             return "" if s.departed or s.status == "OnTime" and late(s) >= 1 else {"OnTime": "on time"}.get(s.status, s.status)
 
+        def off(s):  # past where a partly cancelled train ends, or before it begins
+            return "runs_only_between" in out and ours.get(s.code) not in served
+
         def expected(s):
-            if not s.arrive or "cancel" in f"{s.status} {out.get('status')}".lower():
+            if not s.arrive or "cancel" in s.status.lower() or out.get("status") == "cancelled" or off(s):
                 return None
             return fmt_time(s.depart if s.depart and -2 < late(s) < 1 else s.arrive)
 
@@ -748,7 +821,7 @@ def train_status(number: str) -> dict:
             out["status"] = _later(out["status"], live.minutes_late(out["status"]), late(worst), ours.get(worst.code, worst.name))
         out["stops"] = [{k: v for k, v in {
             "station": ours.get(s.code, s.name), "scheduled": fmt_time(s.depart) if s.depart else None,
-            "expected": expected(s), "departed": s.departed, "status": said(s)}.items()
+            "expected": expected(s), "departed": s.departed, "status": "cancelled here" if off(s) else said(s)}.items()
             if v not in (None, "")} for s in stops]
         out["stops_source"] = "live"
     elif trip:

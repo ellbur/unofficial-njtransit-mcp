@@ -263,9 +263,11 @@ def test_where_a_bus_is_going(njt):
     njt.vehicles = [bus(n) for n in ("1", "2", "3", "4")]
     r = buses.vehicles("161")
     got = {v["vehicle"]: v for v in r["vehicles"]}
-    assert got["1"]["sign"] == "161P" and got["1"]["toward"].startswith("Paterson") and got["1"]["trip_starts"] == "9:10 AM"
-    assert got["2"]["toward"] == "New York"
-    assert "sign" not in got["3"] and got["3"]["toward"].startswith("Port Authority") and "trip_starts" not in got["3"]
+    waiting, other = r["not_on_a_trip_yet"]  # it isn't heading to Paterson, though that's its next trip
+    assert waiting["sign"] == "161P" and waiting["next_trip_toward"].startswith("Paterson") and waiting["next_trip_starts"] == "9:10 AM"
+    assert "1" not in got and "toward" not in waiting and waiting["next_trip_from"].startswith("Port Authority")
+    assert other["next_trip_toward"] == "New York"
+    assert "sign" not in got["3"] and got["3"]["toward"].startswith("Port Authority")
     assert "toward" not in got["4"] and "doesn't say where" in r["note"]
     n = njt.count("getTripStops")
     assert buses.vehicles("161")["vehicles"] == r["vehicles"] and njt.count("getTripStops") == n  # kept

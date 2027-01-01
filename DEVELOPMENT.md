@@ -142,6 +142,17 @@ no bus, or few, from where the rider is, `routes_stopping_nearby` has those that
 
 **Terminals are many stops.** The lanes and gates of Newark Penn Station, the Walter Rand
 Transportation Center and others are grouped (`BusFeed.HUBS`).
+- **A direction isn't a destination.** "The next bus toward Newark" may come from someone getting off long before
+  Newark, so `bus_departures(toward=...)` marks which buses go there and keeps the others that head that way, with
+  where they end. Ones going other ways are counted in `other_ways`, not dropped silently. The rule is in `_Toward`.
+- **A town as the start.** `bus_schedule` looks at every stop in the town and boards each bus at the busiest one.
+  Before, "Toms River" meant one corner there, and the answer was that no buses went to New York.
+- **Buses that haven't begun their trip** are in `not_on_a_trip_yet`. Listed with the others, a model said they were
+  heading to where their next trip goes.
+- **Partly cancelled trains.** "Will be cancelled at Newark Broad Street" means the train runs as far as there
+  (`Alert.partly`). Riders getting off before it aren't told it's cancelled.
+- **Times an alert changes.** A notice with dates that says trains run "23 minutes later than usual" marks that line's
+  trips then with `times_differ`, and quotes it in `times_changed`. New times aren't worked out: notices have exceptions.
 
 ## Configuration
 
