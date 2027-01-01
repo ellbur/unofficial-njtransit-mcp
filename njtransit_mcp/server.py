@@ -128,7 +128,11 @@ async def next_trains(from_station: Station, to_station: Station, count: int = 5
     status is live ("5 min late", "on time") when there's live data; live_note says when there
     isn't, and then times are the timetable's, though trains NJ Transit has announced as
     cancelled or late are still marked. connection_at_risk marks a change the current delay
-    may break, and connection_missed one it will: if_missed is then the train to plan on. likely_departed marks trains that left in the last few minutes.
+    may break, and connection_missed one it will: if_missed is then the train to plan on.
+    likely_departed marks trains that left in the last few minutes. arrives_first, when it's
+    there, is a trip that gets there sooner than the next direct train, or than the first to
+    leave: tell the rider about both. alert_effect says an alert on a train doesn't affect this
+    trip: recommend the train as usual.
     """
     return await _run(trains.next_trains, from_station, to_station, count)
 

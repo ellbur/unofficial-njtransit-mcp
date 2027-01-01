@@ -3,6 +3,7 @@
 import re
 import time
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from conftest import BUS, NOW, board_item, clock, stop_row
@@ -84,6 +85,48 @@ def test_worse_delay_further_on(njt):
         stop_row("NY", "New York", "8:14", "8:10"), stop_row("TR", "Trenton", "9:48", "9:28")])]
     t = next(t for t in trains.next_trains("NYP", "Trenton", 1)["trips"] if t["train"] == "3833")
     assert t["status"] == "4 min late, and expected about 20 min late at Trenton Transit Center"
+
+
+def test_the_trip_that_arrives_first(njt):
+    njt.boards["NY"] = [board_item("3833", "8:10", stops=[stop_row("TR", "Trenton", "10:30", "9:28")]), board_item("3835", "8:40")]
+    first = trains.next_trains("NYP", "Trenton", 2)["arrives_first"]
+    assert "train 3835" in first and "The first to leave, the 8:10 AM, arrives at 10:30 AM" in first
+    live.rail.cache.clear()
+    njt.boards["NY"] = [board_item("3833", "8:10"), board_item("3835", "8:40")]
+    assert "arrives_first" not in trains.next_trains("NYP", "Trenton", 2)  # the first to leave is the first there
+
+    def trip(n, arrive, **k):
+        t = NOW.replace(hour=9, minute=arrive)
+        return (SimpleNamespace(legs=[None] * n), [{"_expected_arrive": t}]), {"summary": f"{n} legs.", "depart": "8:30 AM"} | k
+
+    def said(*trips):
+        return trains._arrives_first(*zip(*trips)).get("arrives_first")
+
+    assert said(trip(2, 3), trip(1, 16)) == ("Of these trips, this one arrives first, at 9:03 AM: 2 legs. "
+                                             "The next direct train, the 8:30 AM, arrives at 9:16 AM, 13 min later.")
+    assert said(trip(2, 13), trip(1, 16)) is None  # hardly sooner
+    assert said(trip(2, 3), trip(2, 16)) is None  # no direct train to prefer it to
+    assert said(trip(2, 3, changes=[{"connection_missed": True}]), trip(1, 16)) is None
+    assert said(trip(1, 3, cancelled=True), trip(2, 10), trip(1, 16)).startswith("Of these trips, this one arrives first, at 9:10")
+    assert said(trip(2, 3, legs=[{"times_differ": True}]), trip(1, 16)) is None
+
+
+def test_cancelled_only_past_the_riders_station(njt, advisories):
+    advisories("rail", [(CANCELLED.replace("is cancelled", "will be cancelled at Newark Penn Station"), "Dec 28, 2026 06:30:00 AM", "x")])
+    njt.boards["NY"] = [board_item("3833", "8:10", late=3), board_item("3835", "8:40")]
+
+    def train(to):
+        return next(t for t in trains.next_trains("NYP", to, 2)["trips"] if t.get("train") == "3833")
+
+    t = train("Newark Penn")
+    assert t["alert_effect"] == ("The alert cuts this train only past Newark Penn Station: the trip from New York Penn Station "
+                                 "to Newark Penn Station is NOT affected.")
+    assert t["alert_effect"] in t["summary"] and "3 min late" in t["summary"] and not t.get("cancelled")
+    t = train("Trenton")
+    assert t["cancelled"] and "alert_effect" not in t
+    live.rail.cache.clear()
+    njt.boards["NY"][0]["STATUS"] = "CANCELLED"  # the board is newer than the alert
+    assert "alert_effect" not in train("Newark Penn")
 
 
 def test_train_leaving_this_minute(monkeypatch):

@@ -22,6 +22,7 @@ from .feeds import FEEDS, LINES, resolve_lines, town_at
 RECENT_MIN = 10  # next_trains also lists direct trains that left this recently
 LATE_LOOKBACK = timedelta(minutes=60)  # a train due this long ago may still be coming
 GRACE = timedelta(minutes=2)  # one expected longer ago than this has gone
+WORTH_SAYING = timedelta(minutes=5)  # how much sooner a trip must arrive for arrives_first
 MAX_CHECKS = 4  # single-train lookups per answer
 MAX_BOARDS = 4  # stations' live boards per answer
 ALERT_LIMIT = 8  # alerts attached to a trip
@@ -170,6 +171,10 @@ class Overlay:
             if off and any(r.rerouted and r.alert_id == off[0].alert_id for r in changed):  # it goes on, but another way
                 d.pop("runs_only_to", None)
                 d["rerouted"] = True
+        if whole and not d.get("cancelled") and (part := self.part(leg)):  # and the rider's stations are both in it
+            name = lambda k: self.feed.stations[leg.trip.times[k].station].name
+            d["alert_effect"] = (f"The alert cuts this train only {f'past {name(part[1])}' if part[0] == 0 else f'before {name(part[0])}'}: "
+                                 f"the trip from {name(leg.i)} to {name(leg.j)} is NOT affected.")
         return d
 
     def part(self, leg: Leg) -> tuple[int, int] | None:
@@ -343,7 +348,8 @@ def _status_text(d: dict) -> str:
     if d.get("track"):
         parts.append(f"track {d['track']}")
     return (f" Live: {', '.join(parts)}." if parts else "") + (
-        f" It runs only to {d['runs_only_to']}: {_brief(d)}" if "runs_only_to" in d else "")
+        f" It runs only to {d['runs_only_to']}: {_brief(d)}" if "runs_only_to" in d else "") + (
+        f" {d['alert_effect']}" if "alert_effect" in d else "")
 
 
 def journey_dict(feed, j: Journey, day: date | None, extras: list[dict] | None = None) -> dict:
@@ -659,11 +665,13 @@ def next_trains(from_station, to_station, count) -> dict:
         d["likely_departed"] = True
         d["summary"] = "Has likely left: " + d["summary"]
         trips.append(d)
-    trips += [journey_dict(feed, j, now.date(), x) for j, x in listed]
-    trips += _extra_trains(feed, over, origin, dest, now, trips)
+    dicts = [journey_dict(feed, j, now.date(), x) for j, x in listed]
+    trips += dicts
+    extra = _extra_trains(feed, over, origin, dest, now, trips)
+    trips += extra
     result = {"from": origin.name, "to": dest.name, "as_of": fmt_time(now),
-              "source": "live boards and timetable" if over.boards else "published timetable", "trips": trips,
-              **outside_warning(feed, now.date())}
+              "source": "live boards and timetable" if over.boards else "published timetable",
+              **({} if extra else _arrives_first(listed, dicts)), "trips": trips, **outside_warning(feed, now.date())}
     if any(t.get("on_live_board") is False for t in trips):
         result["board_note"] = ("Trains marked on_live_board: false are missing from the live board, but haven't left "
                                 f"{origin.name} yet according to NJ Transit's data on the train itself.")
@@ -673,6 +681,25 @@ def next_trains(from_station, to_station, count) -> dict:
     result |= trip_alerts(feed, [g for j, _ in listed + gone[-2:] for g in j.legs], [origin, dest], over.alerts, now.date())
     result |= tip(origin, dest)
     return result | over.result()
+
+
+def _arrives_first(listed: list[tuple[Journey, list[dict]]], dicts: list[dict]) -> dict:
+    """The trip that gets there first, when a rider could miss it: it needs a change and a direct
+    train gets there later, or it leaves after one it overtakes. Models answering "the next train"
+    gave the next direct one and left out a quicker trip with a change."""
+    if any(d.get("times_differ") or any(g.get("times_differ") for g in d.get("legs", [])) for d in dicts):
+        return {}
+    usable = [(x[-1]["_expected_arrive"], len(j.legs), d) for (j, x), d in zip(listed, dicts)
+              if not d.get("cancelled") and not any("connection_missed" in c for c in d.get("changes", []))]
+    if not usable:
+        return {}
+    arrive, legs, best = min(usable, key=lambda t: t[:2])
+    other, what = (next((t for t in usable if t[1] == 1), None), "next direct train") if legs > 1 else (usable[0], "first to leave")
+    if not other or other[0] - arrive < WORTH_SAYING:
+        return {}
+    return {"arrives_first": f"Of these trips, this one arrives first, at {fmt_time(arrive)}: {best['summary']} "
+                             f"The {what}, the {other[2]['depart']}, arrives at {fmt_time(other[0])}, "
+                             f"{round((other[0] - arrive).total_seconds() / 60)} min later."}
 
 
 def _extra_trains(feed, over: Overlay, origin, dest, now, listed: list[dict]) -> list[dict]:
