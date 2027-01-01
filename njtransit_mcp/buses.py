@@ -584,8 +584,8 @@ def departures(stop, route, count, toward=None) -> dict:
         if found["goes_there"]:
             d["summary"] += f" Goes to {way.dest.name}: arrives at {d['get_off_at']} {d.get('expected_arrive') or 'at ' + d['arrive']}."
         else:
-            d["summary"] += (f" ENDS SHORT OF {way.dest.name.upper()}: it heads that way as far as {d['gets_closest_at']}, {d['closest_km']} km "
-                             "from it. No use for going there, but good for a rider getting off before that.")
+            d["summary"] += (f" Same direction as {way.dest.name}, but ENDS SHORT OF IT at {d['gets_closest_at']}, {d['closest_km']} km away: "
+                             "right for a rider getting off by then.")
         return True
 
     for dt, ti, p in deps:
@@ -611,11 +611,16 @@ def departures(stop, route, count, toward=None) -> dict:
                 else "scheduled, but not on the live board: it may have left early, or not be running")
         if b:
             d |= {k: v for k, v in (("gate", b.gate), ("crowding", b.crowding), ("vehicle", b.vehicle)) if v}
-        s = f"Route {d['route']} toward {d['toward']} leaves at {d['depart']}"
-        if "expected" in d:
-            s += f", expected {d['expected']} ({d['status']})"
-        else:
+        # When it will really leave comes first. Given "5:35 PM, expected 5:48 PM", Haiku sometimes passed
+        # over the late bus for a later one that was on time.
+        s = f"Route {d['route']} toward {d['toward']} leaves at {_leaves(d)}"
+        if "expected" not in d:
             s += " (timetable time, not live)"
+        elif d["expected"] == d["depart"]:
+            s += f" ({d['status']})"
+        else:
+            s += f" ({d['status']}; the timetable says {d['depart']})"
+            d = {"expected": d["expected"], **d}
         if "gate" in d:
             s += f", gate {d['gate']}"
         d = {"summary": s + ".", **d}
@@ -678,13 +683,44 @@ def departures(stop, route, count, toward=None) -> dict:
     return result | route_alerts(routes, now.date())
 
 
+def _leaves(d: dict) -> str:
+    return d.get("expected") or d["depart"]
+
+
+def _brief(d: dict) -> str:
+    """A bus in a few words, by when it's due now."""
+    arrive = d.get("expected_arrive") or d.get("arrive")
+    return (f"{d['route']} toward {d['toward']}, leaving at {_leaves(d)}" + (
+        " (timetable time, not live)" if "expected" not in d else f" ({d['status']})" if "late" in d.get("status", "") else "")
+            + (f", arriving {arrive}" if arrive and d.get("goes_there") else ""))
+
+
 def _toward_result(way: _Toward, rows, others, unsure, corner, route, sign, now) -> dict:
     name = way.dest.name
     running = [d for _, d in rows if not d.get("cancelled")]
     going = next((d for d in running if d["goes_there"]), None)
     short = next((d for d in running if not d["goes_there"]), None)
     out = {}
-    if short:
+    signs = {}
+    for d in running:
+        if d["goes_there"]:
+            signs.setdefault((d["route"], d["toward"]), d)
+    first = list(signs.values())[:4]
+    rest = f" Also going there: {'; '.join(map(_brief, first[1:]))}." if first[1:] else ""
+    if short and going and running.index(short) < running.index(going):
+        # Haiku saw the bus that ends short, and left it out as not what was asked for, or warned riders off it.
+        out["answer"] = (f"The first bus that way is the {_brief(short)}, ending at {short['gets_closest_at']}, before {name}. "
+                         f"The first all the way to {name} is the {_brief(going)}.{rest}")
+        out["how_to_read"] = (f"Tell the rider both buses in answer: 'toward {name}' is usually a direction, and both go that way. Say where "
+                              f"the first one ends. If they said {name} is where they get off, leave it out. If they get off "
+                              "before that, call this again with that stop or town as toward to see which buses serve it.")
+    elif going and len(first) > 1:
+        # It also took a sign naming a nearer place for the other direction, or for a branch that wouldn't do.
+        out["answer"] = f"The first bus to {name} is the {_brief(going)}.{rest}"
+        out["how_to_read"] = (f"All the buses in answer stop in {name} and go the same direction, whatever place their sign names. Lead with "
+                              "the first even if the rider named another sign or direction, then give the one they named. Stops "
+                              f"in {name} differ by bus: say where each goes if it matters.")
+    elif short:
         out["how_to_read"] = (f"Some of these go to {name} (goes_there true) and some only head that way (false). For a rider going to {name}, "
                               f"give next_going_there, not the others. If {name} is only the direction and they get off before it, the others "
                               "are as good if they serve the rider's stop: call this again with that stop or town as toward to see "

@@ -13,8 +13,13 @@ def test_which_buses_go_there(njt):
     assert going["expected_arrive"] == "about 9:15 AM"
     # The 165 ends in Hackensack: on the way, so it's kept, and says where it stops short.
     short = rows["165", "8:15 AM"]
-    assert not short["goes_there"] and "ENDS SHORT OF PATERSON" in short["summary"] and "Hackensack" in short["gets_closest_at"]
+    assert not short["goes_there"] and "Same direction as Paterson, but ENDS SHORT OF IT at" in short["summary"] and "Hackensack" in short["gets_closest_at"]
     assert r["next_going_there"] == going["summary"] and r["next_that_ends_short"] == short["summary"]
+    # A late bus is given by when it's due now, and both buses in one line: models passed over the
+    # late one, and left out the one that ends short.
+    assert going["summary"].startswith("Route 161 toward Paterson leaves at 8:30 AM (20 min late; the timetable says 8:10 AM)")
+    assert r["answer"].startswith("The first bus that way is the 165 toward Westwood, leaving at 8:15 AM (timetable time, not live), ending at ")
+    assert "Hackensack, before Paterson. The first all the way to Paterson is the 161" in r["answer"]
     # Going to Hackensack, the Paterson buses don't help and aren't dropped without a word.
     r = buses.departures("Port Authority", None, 10, "Hackensack")
     assert [d["route"] for d in r["departures"] if d["goes_there"]] == ["165"]
@@ -25,6 +30,12 @@ def test_the_next_bus_that_way_may_not_be_one_that_goes_there():
     r = buses.departures("Port Authority", None, 1, "27340")  # only the 161P, last of the four
     assert r["next_going_there"].startswith("Route 161P") and r["next_that_ends_short"].startswith("Route 161 ")
     assert [d["route"] for d in r["departures"]] == ["161", "161P"]  # past count, so that one that goes there is shown
+
+
+def test_signs_that_all_go_there_are_given_together():
+    r = buses.departures("Port Authority", "161", 10, "Paterson")
+    assert r["answer"].startswith("The first bus to Paterson is the 161 toward Paterson, leaving at 8:10 AM")
+    assert "Also going there: 161P toward Paterson via Plank Rd, leaving at " in r["answer"] and "same direction" in r["how_to_read"]
 
 
 def test_a_place_that_is_not_known_hides_nothing():
